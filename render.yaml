@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: runtime-error-sentinel
+    runtime: python
+    plan: starter
+    buildCommand: pip install .
+    startCommand: uvicorn sentinel.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /healthz
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.10
+      - key: DATABASE_PATH
+        value: /var/data/errors.db
+      - key: INGEST_API_KEY
+        generateValue: true
+      - key: ADMIN_API_KEY
+        generateValue: true
+    disk:
+      name: sentinel-data
+      mountPath: /var/data
+      sizeGB: 1
