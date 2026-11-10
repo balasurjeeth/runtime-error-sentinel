@@ -64,7 +64,7 @@ def public_incident(incident: dict[str, Any]) -> dict[str, Any]:
         for key in (
             "id", "kind", "message", "stack", "url", "environment", "release",
             "proposal", "first_seen", "last_seen", "occurrences",
-            "approval_status", "notification_status",
+            "approval_status", "notification_status", "notifications_sent",
         )
     }
 
@@ -118,7 +118,7 @@ def create_app(settings: Settings | None = None, database: Database | None = Non
     @app.post("/v1/errors", status_code=202, dependencies=[Depends(ingest_auth)])
     def report_error(report: ErrorReport) -> dict[str, Any]:
         clean_url = sanitize_url(report.url)
-        incident, is_new, token = db.record(
+        incident, is_new, token, should_notify = db.record(
             incident_id=str(uuid.uuid4()),
             incident_fingerprint=fingerprint(report.kind, report.message, report.stack),
             kind=report.kind,
@@ -128,11 +128,15 @@ def create_app(settings: Settings | None = None, database: Database | None = Non
             environment=report.environment,
             release=report.release,
             proposal=suggest_fix(report.kind, report.message, report.stack),
+            alert_enabled=bool(config.alert_email),
+            alert_repeat_interval_seconds=config.alert_repeat_interval_seconds,
         )
-        if is_new:
+        if should_notify:
             notification_status = notify_new_incident(config, incident, token)
             db.set_notification_status(incident["id"], notification_status)
-            incident["notification_status"] = notification_status
+            incident = db.get(incident["id"])
+            if incident is None:
+                raise RuntimeError("Incident disappeared while updating notification status")
             if notification_status == "failed":
                 logger.error("Incident %s was stored but its email notification failed", incident["id"])
         return {"incident": public_incident(incident), "created": is_new}
