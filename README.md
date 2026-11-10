@@ -48,6 +48,12 @@ capture console output, network traffic, form data, or user identity. Install it
 only where you have permission to monitor, and make any required privacy
 disclosures to your users.
 
+After `RuntimeErrorSentinel.init()` runs, browser reporting stays active for
+that page until it is unloaded or `RuntimeErrorSentinel.destroy()` is called.
+Each captured event is submitted once; the server groups matching errors into
+one incident. This is continuous event reporting while the app is running, not
+a background browser process or a code debugger.
+
 Server applications can submit the same JSON format directly:
 
 ```http
@@ -61,8 +67,16 @@ Content-Type: application/json
 `kind` and `message` are required; `stack`, `url`, `environment`, and `release`
 are optional. Payload fields are length-limited. Reports with the same normalized
 kind, message, and leading stack frames share an incident and increment its
-occurrence count. A new incident is emailed once when SMTP is configured;
-repeat reports do not send repeat emails.
+occurrence count. By default, SMTP sends one email for each new incident;
+repeat reports do not send more email. Set
+`ALERT_REPEAT_INTERVAL_SECONDS` to a value of at least 60 to enable reminder
+emails while the error continues to be reported. For example, `3600` permits
+at most one reminder per incident per hour. A reminder is triggered only when
+a new matching report arrives after that interval; this service does not run a
+timer to send reminders when the app is quiet. Only the first email includes
+the one-time approval link; reminders direct operators to the authenticated
+admin API. Ingest responses include
+`notifications_sent` so operators can see the alert count.
 
 ## Inspect and approve
 
@@ -108,12 +122,24 @@ suggestion. Approval links are incident-scoped and expire after seven days.
 | `SMTP_USERNAME` / `SMTP_PASSWORD` | No | Optional paired SMTP credentials |
 | `SMTP_FROM` | With `ALERT_EMAIL` | Sender email address |
 | `SMTP_USE_SSL` | No | Use implicit TLS (usually port 465); otherwise STARTTLS is required |
+| `ALERT_REPEAT_INTERVAL_SECONDS` | No | `0` sends once per incident (default); otherwise reminder cadence, 60 seconds to 1 year |
 
 Use separate, randomly generated API keys of at least 32 characters and store them as environment secrets.
 The service fails closed when either key is missing. SMTP failures are logged
 and exposed as `notification_status: "failed"`; the error itself is still stored.
 SQLite is suitable for a single service instance with a persistent disk. Back up
 the database and restrict disk and admin-key access.
+
+**How long does it run?** The service monitors continuously for as long as its
+host keeps the deployment healthy; there is no built-in session time limit.
+Browser monitoring starts when the snippet is initialized on each page and
+stops when that page unloads. Ingestion, deduplication, and heuristic
+suggestions happen during each report request. SMTP delivery is attempted for
+new incidents (and due reminders) as part of that request; SMTP socket
+operations use a 10-second timeout. Notification failures are recorded rather
+than discarding the incident. The database has no automatic incident-retention
+policy, so stored incidents remain until an operator manages the database or
+configures external retention.
 
 ## Deploy on Render
 
@@ -131,7 +157,7 @@ successfully started the service.
 - `POST /v1/errors` — report an error (`X-Ingest-Key`)
 - `GET /v1/errors` and `GET /v1/errors/{id}` — inspect incidents (`X-Admin-Key`)
 - `POST /v1/errors/{id}/approval` — explicitly approve or reject (`X-Admin-Key`)
-- `GET /approve/{id}?token=...` — confirmation page linked from email
+- `GET /approve/{id}#token=...` — confirmation page linked from email
 - `POST /approve/{id}` — submit the email-link decision
 
 Run tests with `pytest`.

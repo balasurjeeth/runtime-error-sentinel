@@ -19,11 +19,13 @@ def notify_new_incident(settings: Settings, incident: dict, token: str | None) -
     message = EmailMessage()
     subject_kind = re.sub(r"[\r\n\x00-\x1f\x7f]+", " ", incident["kind"])
     subject_text = re.sub(r"[\r\n\x00-\x1f\x7f]+", " ", incident["message"][:100])
-    message["Subject"] = f"[Runtime Error Sentinel] {subject_kind}: {subject_text}"
+    reminder = " Reminder" if incident.get("notifications_sent", 0) else ""
+    message["Subject"] = f"[Runtime Error Sentinel]{reminder} {subject_kind}: {subject_text}"
     message["From"] = settings.smtp_from
     message["To"] = settings.alert_email
     text = [
-        "A new runtime error was reported.",
+        "A recurring runtime error was reported." if reminder
+        else "A new runtime error was reported.",
         "",
         f"Incident: {incident['id']}",
         f"Kind: {incident['kind']}",

@@ -47,8 +47,35 @@ class Database:
                     approval_status TEXT NOT NULL DEFAULT 'pending',
                     approval_token_hash TEXT NOT NULL,
                     approval_expires_at TEXT NOT NULL,
-                    notification_status TEXT NOT NULL DEFAULT 'pending'
+                    notification_status TEXT NOT NULL DEFAULT 'pending',
+                    last_notification_attempt_at TEXT,
+                    notifications_sent INTEGER NOT NULL DEFAULT 0
                 )
+                """
+            )
+            columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(incidents)")
+            }
+            if "last_notification_attempt_at" not in columns:
+                connection.execute(
+                    "ALTER TABLE incidents ADD COLUMN last_notification_attempt_at TEXT"
+                )
+            if "notifications_sent" not in columns:
+                connection.execute(
+                    "ALTER TABLE incidents ADD COLUMN notifications_sent INTEGER NOT NULL DEFAULT 0"
+                )
+            connection.execute(
+                """
+                UPDATE incidents
+                SET last_notification_attempt_at = COALESCE(last_seen, first_seen)
+                WHERE last_notification_attempt_at IS NULL
+                  AND notification_status IN ('sent', 'failed')
+                """
+            )
+            connection.execute(
+                """
+                UPDATE incidents SET notifications_sent = 1
+                WHERE notification_status = 'sent' AND notifications_sent = 0
                 """
             )
             connection.execute(
@@ -67,7 +94,9 @@ class Database:
         environment: str | None,
         release: str | None,
         proposal: str,
-    ) -> tuple[dict[str, Any], bool, str | None]:
+        alert_enabled: bool,
+        alert_repeat_interval_seconds: int,
+    ) -> tuple[dict[str, Any], bool, str | None, bool]:
         now = utc_now()
         token = secrets.token_urlsafe(32)
         token_hash = hashlib.sha256(token.encode()).hexdigest()
@@ -82,17 +111,31 @@ class Database:
                     "UPDATE incidents SET last_seen = ?, occurrences = occurrences + 1 WHERE id = ?",
                     (timestamp(now), row["id"]),
                 )
+                should_notify = False
+                status = row["notification_status"]
+                last_attempt = row["last_notification_attempt_at"]
+                if alert_enabled and status != "sending":
+                    if status in {"pending", "disabled"}:
+                        should_notify = True
+                    elif alert_repeat_interval_seconds and last_attempt:
+                        due_at = now - timedelta(seconds=alert_repeat_interval_seconds)
+                        should_notify = last_attempt <= timestamp(due_at)
+                if should_notify:
+                    connection.execute(
+                        "UPDATE incidents SET notification_status = 'sending' WHERE id = ?",
+                        (row["id"],),
+                    )
                 current = connection.execute(
                     "SELECT * FROM incidents WHERE id = ?", (row["id"],)
                 ).fetchone()
-                return dict(current), False, None
+                return dict(current), False, None, should_notify
             connection.execute(
                 """
                 INSERT INTO incidents (
                     id, fingerprint, kind, message, stack, url, environment, release,
                     proposal, first_seen, last_seen, approval_token_hash,
                     approval_expires_at, notification_status
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'sending')
                 """,
                 (
                     incident_id, incident_fingerprint, kind, message, stack, url,
@@ -103,14 +146,33 @@ class Database:
             inserted = connection.execute(
                 "SELECT * FROM incidents WHERE id = ?", (incident_id,)
             ).fetchone()
-            return dict(inserted), True, token
+            return dict(inserted), True, token, True
 
     def set_notification_status(self, incident_id: str, status: str) -> None:
         with self.connect() as connection:
-            connection.execute(
-                "UPDATE incidents SET notification_status = ? WHERE id = ?",
-                (status, incident_id),
-            )
+            if status == "sent":
+                connection.execute(
+                    """
+                    UPDATE incidents
+                    SET notification_status = ?, last_notification_attempt_at = ?,
+                        notifications_sent = notifications_sent + 1
+                    WHERE id = ?
+                    """,
+                    (status, timestamp(utc_now()), incident_id),
+                )
+            else:
+                connection.execute(
+                    """
+                    UPDATE incidents
+                    SET notification_status = ?,
+                        last_notification_attempt_at = CASE
+                            WHEN ? = 'failed' THEN ?
+                            ELSE last_notification_attempt_at
+                        END
+                    WHERE id = ?
+                    """,
+                    (status, status, timestamp(utc_now()), incident_id),
+                )
 
     def get(self, incident_id: str) -> dict[str, Any] | None:
         with self.connect() as connection:
