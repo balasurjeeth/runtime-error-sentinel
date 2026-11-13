@@ -4,19 +4,26 @@ import html
 import hmac
 import logging
 import secrets
+import sqlite3
 import uuid
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from typing import Annotated, Any
-from urllib.parse import parse_qs
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from sentinel.analysis import fingerprint, sanitize_url, suggest_fix
 from sentinel.config import Settings
 from sentinel.database import Database
-from sentinel.models import ApprovalDecision, ApprovalToken, ErrorReport
+from sentinel.models import (
+    ApprovalDecision,
+    ApprovalToken,
+    ErrorReport,
+    IncidentStatusUpdate,
+    UserCreate,
+)
 from sentinel.notifications import notify_new_incident
 
 logger = logging.getLogger("sentinel")
@@ -65,6 +72,8 @@ def public_incident(incident: dict[str, Any]) -> dict[str, Any]:
             "id", "kind", "message", "stack", "url", "environment", "release",
             "proposal", "first_seen", "last_seen", "occurrences",
             "approval_status", "notification_status", "notifications_sent",
+            "status", "occurrences_since_last_alert", "last_alert_occurrences",
+            "backoff_count", "is_regression",
         )
     }
 
@@ -77,7 +86,16 @@ def create_app(settings: Settings | None = None, database: Database | None = Non
     async def lifespan(_: FastAPI):
         config.validate()
         config.prepare_database_directory()
-        db.initialize()
+        db.initialize(
+            default_name="Default owner",
+            default_email=config.alert_email,
+            ingest_api_key=config.ingest_api_key,
+            admin_api_key=config.admin_api_key,
+            alert_repeat_interval_seconds=config.alert_repeat_interval_seconds,
+            alert_backoff_multiplier=config.alert_backoff_multiplier,
+            slack_webhook_url=config.slack_webhook_url,
+            discord_webhook_url=config.discord_webhook_url,
+        )
         yield
 
     app = FastAPI(
@@ -105,22 +123,47 @@ def create_app(settings: Settings | None = None, database: Database | None = Non
         ):
             raise HTTPException(status_code=401, detail=f"Invalid {header_name}")
 
-    def ingest_auth(key: Annotated[str | None, Header(alias="X-Ingest-Key")] = None) -> None:
-        require_key(key, config.ingest_api_key, "ingest key")
+    def ingest_auth(
+        key: Annotated[str | None, Header(alias="X-Ingest-Key")] = None,
+    ) -> dict[str, Any]:
+        if key is None:
+            raise HTTPException(status_code=401, detail="Invalid ingest key")
+        user = db.get_user_by_key(key, "ingest")
+        if user is None:
+            raise HTTPException(status_code=401, detail="Invalid ingest key")
+        return user
 
-    def admin_auth(key: Annotated[str | None, Header(alias="X-Admin-Key")] = None) -> None:
-        require_key(key, config.admin_api_key, "admin key")
+    def admin_auth(
+        key: Annotated[str | None, Header(alias="X-Admin-Key")] = None,
+    ) -> dict[str, Any]:
+        if key is None:
+            raise HTTPException(status_code=401, detail="Invalid admin key")
+        user = db.get_user_by_key(key, "admin")
+        if user is None:
+            raise HTTPException(status_code=401, detail="Invalid admin key")
+        return user
+
+    def platform_auth(
+        key: Annotated[str | None, Header(alias="X-Admin-Key")] = None,
+    ) -> None:
+        require_key(key, config.admin_api_key, "platform admin key")
 
     @app.get("/healthz")
     def health() -> dict[str, str]:
         return {"status": "ok"}
 
-    @app.post("/v1/errors", status_code=202, dependencies=[Depends(ingest_auth)])
-    def report_error(report: ErrorReport) -> dict[str, Any]:
+    @app.post("/v1/errors", status_code=202)
+    def report_error(
+        report: ErrorReport,
+        user: dict[str, Any] = Depends(ingest_auth),
+    ) -> dict[str, Any]:
         clean_url = sanitize_url(report.url)
+        # 2026-11-11: Identical errors from different owners remain separate incidents.
         incident, is_new, token, should_notify = db.record(
             incident_id=str(uuid.uuid4()),
-            incident_fingerprint=fingerprint(report.kind, report.message, report.stack),
+            incident_fingerprint=fingerprint(
+                report.kind, report.message, report.stack, tenant_id=user["id"]
+            ),
             kind=report.kind,
             message=report.message.strip(),
             stack=report.stack,
@@ -128,37 +171,100 @@ def create_app(settings: Settings | None = None, database: Database | None = Non
             environment=report.environment,
             release=report.release,
             proposal=suggest_fix(report.kind, report.message, report.stack),
-            alert_enabled=bool(config.alert_email),
-            alert_repeat_interval_seconds=config.alert_repeat_interval_seconds,
+            user_id=user["id"],
+            alert_enabled=bool(
+                user["email"] or user["slack_webhook_url"] or user["discord_webhook_url"]
+            ),
+            alert_repeat_interval_seconds=user["alert_repeat_interval_seconds"],
+            alert_backoff_multiplier=user["alert_backoff_multiplier"],
         )
         if should_notify:
-            notification_status = notify_new_incident(config, incident, token)
-            db.set_notification_status(incident["id"], notification_status)
+            user_settings = replace(
+                config,
+                alert_email=user["email"],
+                alert_repeat_interval_seconds=user["alert_repeat_interval_seconds"],
+                alert_backoff_multiplier=user["alert_backoff_multiplier"],
+                slack_webhook_url=user["slack_webhook_url"],
+                discord_webhook_url=user["discord_webhook_url"],
+            )
+            notification_status = notify_new_incident(user_settings, incident, token)
+            db.set_notification_status(
+                incident["id"],
+                notification_status,
+                alert_occurrences=incident["alert_occurrences"],
+            )
             incident = db.get(incident["id"])
             if incident is None:
                 raise RuntimeError("Incident disappeared while updating notification status")
             if notification_status == "failed":
-                logger.error("Incident %s was stored but its email notification failed", incident["id"])
+                logger.error("Incident %s was stored but all notification channels failed", incident["id"])
         return {"incident": public_incident(incident), "created": is_new}
 
-    @app.get("/v1/errors", dependencies=[Depends(admin_auth)])
-    def list_errors(limit: Annotated[int, Query(ge=1, le=100)] = 50) -> dict[str, Any]:
-        incidents = db.list(limit)
+    @app.get("/v1/errors")
+    def list_errors(
+        user: dict[str, Any] = Depends(admin_auth),
+        limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    ) -> dict[str, Any]:
+        incidents = db.list(user["id"], limit)
         return {"incidents": [public_incident(item) for item in incidents]}
 
-    @app.get("/v1/errors/{incident_id}", dependencies=[Depends(admin_auth)])
-    def get_error(incident_id: str) -> dict[str, Any]:
-        incident = db.get(incident_id)
+    @app.get("/v1/errors/{incident_id}")
+    def get_error(
+        incident_id: str,
+        user: dict[str, Any] = Depends(admin_auth),
+    ) -> dict[str, Any]:
+        incident = db.get(incident_id, user["id"])
         if incident is None:
             raise HTTPException(status_code=404, detail="Incident not found")
         return {"incident": public_incident(incident)}
 
-    @app.post("/v1/errors/{incident_id}/approval", dependencies=[Depends(admin_auth)])
-    def admin_decide(incident_id: str, decision: ApprovalDecision) -> dict[str, str]:
-        result = db.decide_as_admin(incident_id, decision.decision)
+    @app.post("/v1/errors/{incident_id}/approval")
+    def admin_decide(
+        incident_id: str,
+        decision: ApprovalDecision,
+        user: dict[str, Any] = Depends(admin_auth),
+    ) -> dict[str, str]:
+        result = db.decide_as_admin(incident_id, user["id"], decision.decision)
         if result != "ok":
             raise HTTPException(status_code=404, detail="Incident not found or already decided")
         return {"incident_id": incident_id, "approval_status": f"{decision.decision}d"}
+
+    @app.post("/v1/errors/{incident_id}/status")
+    def update_incident_status(
+        incident_id: str,
+        update: IncidentStatusUpdate,
+        user: dict[str, Any] = Depends(admin_auth),
+    ) -> dict[str, str]:
+        if not db.update_status(incident_id, user["id"], update.status):
+            raise HTTPException(status_code=404, detail="Incident not found")
+        return {"incident_id": incident_id, "status": update.status}
+
+    @app.get("/v1/users", dependencies=[Depends(platform_auth)])
+    def list_users() -> dict[str, Any]:
+        return {"users": db.list_users()}
+
+    @app.post("/v1/users", status_code=201, dependencies=[Depends(platform_auth)])
+    def create_user(user: UserCreate, response: Response) -> dict[str, Any]:
+        if user.email and not (config.smtp_host and config.smtp_from):
+            raise HTTPException(
+                status_code=503,
+                detail="Configure SMTP_HOST and SMTP_FROM before creating email-notifying users",
+            )
+        try:
+            created = db.create_user(
+                display_name=user.display_name.strip(),
+                email=user.email.strip().lower() if user.email else None,
+                alert_repeat_interval_seconds=user.alert_repeat_interval_seconds,
+                alert_backoff_multiplier=user.alert_backoff_multiplier,
+                slack_webhook_url=user.slack_webhook_url,
+                discord_webhook_url=user.discord_webhook_url,
+            )
+        except sqlite3.IntegrityError:
+            raise HTTPException(status_code=409, detail="Could not create user") from None
+        response.headers["Cache-Control"] = "no-store"
+        created["slack_webhook_configured"] = bool(user.slack_webhook_url)
+        created["discord_webhook_configured"] = bool(user.discord_webhook_url)
+        return created
 
     @app.get("/approve/{incident_id}", response_class=HTMLResponse)
     def approval_page(incident_id: str):
@@ -192,27 +298,11 @@ def create_app(settings: Settings | None = None, database: Database | None = Non
     title.textContent = "Review suggested next step";
     panel.appendChild(title);
     [incident.kind + ": " + incident.message, incident.proposal,
-      "No code will be changed by this service."].forEach(function (text) {{
+      "No code will be changed by this service. This link is read-only; only the owner can approve or reject using their admin key."].forEach(function (text) {{
       var paragraph = document.createElement("p");
       paragraph.textContent = text;
       panel.appendChild(paragraph);
     }});
-    var form = document.createElement("form");
-    form.method = "post";
-    form.action = "/approve/{safe_id}";
-    var hidden = document.createElement("input");
-    hidden.type = "hidden";
-    hidden.name = "token";
-    hidden.value = token;
-    form.appendChild(hidden);
-    ["approve", "reject"].forEach(function (decision) {{
-      var button = document.createElement("button");
-      button.name = "decision";
-      button.value = decision;
-      button.textContent = decision === "approve" ? "Approve" : "Reject";
-      form.appendChild(button);
-    }});
-    panel.appendChild(form);
   }}).catch(function (error) {{
     panel.textContent = error.message;
   }});
@@ -238,38 +328,6 @@ def create_app(settings: Settings | None = None, database: Database | None = Non
             "message": incident["message"],
             "proposal": incident["proposal"],
         }
-
-    @app.post("/approve/{incident_id}", response_class=HTMLResponse)
-    async def approve_from_email(incident_id: str, request: Request):
-        content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-        if content_type != "application/x-www-form-urlencoded":
-            raise HTTPException(status_code=415, detail="Expected URL-encoded form data")
-        try:
-            fields = parse_qs(
-                (await request.body()).decode("ascii"),
-                strict_parsing=True,
-                max_num_fields=2,
-            )
-        except (UnicodeDecodeError, ValueError):
-            raise HTTPException(status_code=422, detail="Invalid approval form") from None
-        token_values = fields.get("token", [])
-        decision_values = fields.get("decision", [])
-        token = token_values[0] if len(token_values) == 1 else ""
-        decision = decision_values[0] if len(decision_values) == 1 else ""
-        if decision not in {"approve", "reject"} or not 20 <= len(token) <= 128:
-            raise HTTPException(status_code=422, detail="Invalid approval decision")
-        result = db.decide_with_token(incident_id, token, decision)
-        if result == "invalid":
-            raise HTTPException(status_code=404, detail="Approval link is invalid")
-        if result == "expired":
-            raise HTTPException(status_code=410, detail="Approval link has expired")
-        if result == "already_decided":
-            raise HTTPException(status_code=410, detail="This proposal has already been decided")
-        return HTMLResponse(
-            f"<h1>Proposal {decision}d</h1><p>Your decision has been recorded. "
-            "This service did not modify any code.</p>",
-            headers={"Cache-Control": "no-store"},
-        )
 
     return app
 

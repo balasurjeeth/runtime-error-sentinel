@@ -1,4 +1,6 @@
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from sentinel.config import _validate_webhook_url
 
 
 class ErrorReport(BaseModel):
@@ -18,7 +20,54 @@ class ApprovalDecision(BaseModel):
     decision: str = Field(pattern="^(approve|reject)$")
 
 
+class IncidentStatusUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: str = Field(pattern="^(open|resolved|muted)$")
+
+
 class ApprovalToken(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     token: str = Field(min_length=20, max_length=128)
+
+
+class UserCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    display_name: str = Field(min_length=1, max_length=100)
+    email: str | None = Field(
+        default=None,
+        min_length=6,
+        max_length=254,
+        pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$",
+    )
+    alert_repeat_interval_seconds: int = Field(default=0, ge=0, le=31_536_000)
+    alert_backoff_multiplier: float = Field(default=1.0, ge=1.0, le=10.0)
+    slack_webhook_url: str | None = Field(default=None, max_length=2048)
+    discord_webhook_url: str | None = Field(default=None, max_length=2048)
+
+    @field_validator("display_name")
+    @classmethod
+    def display_name_must_not_be_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Display name must not be blank")
+        return value
+
+    @model_validator(mode="after")
+    def validate_reminder_interval(self):
+        interval = self.alert_repeat_interval_seconds
+        if interval != 0 and interval < 60:
+            raise ValueError("Reminder interval must be 0 or at least 60 seconds")
+        if not any((self.email, self.slack_webhook_url, self.discord_webhook_url)):
+            raise ValueError("At least one notification destination is required")
+        for provider, url in (
+            ("Slack", self.slack_webhook_url),
+            ("Discord", self.discord_webhook_url),
+        ):
+            if url:
+                try:
+                    _validate_webhook_url(provider, url)
+                except RuntimeError as error:
+                    raise ValueError(str(error)) from error
+        return self
