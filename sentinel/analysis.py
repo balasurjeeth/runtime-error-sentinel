@@ -17,13 +17,14 @@ def sanitize_url(url: str | None) -> str | None:
     return urlunsplit((parts.scheme, parts.netloc.rsplit("@", 1)[-1], parts.path, "", ""))
 
 
-def fingerprint(kind: str, message: str, stack: str | None) -> str:
+def fingerprint(kind: str, message: str, stack: str | None, tenant_id: str = "default") -> str:
     leading_frames = "\n".join((stack or "").splitlines()[:5])
     normalized = "\n".join(
         re.sub(r"\s+", " ", part.strip()).lower()
         for part in (kind, message, leading_frames)
     )
-    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+    digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+    return f"tenant:{tenant_id}:{digest}"
 
 
 def suggest_fix(kind: str, message: str, stack: str | None) -> str:

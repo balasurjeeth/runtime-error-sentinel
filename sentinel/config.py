@@ -21,6 +21,9 @@ class Settings:
     smtp_from: str | None
     smtp_use_ssl: bool
     alert_repeat_interval_seconds: int
+    alert_backoff_multiplier: float
+    slack_webhook_url: str | None
+    discord_webhook_url: str | None
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -47,6 +50,9 @@ class Settings:
             smtp_from=optional("SMTP_FROM"),
             smtp_use_ssl=os.getenv("SMTP_USE_SSL", "").lower() in {"1", "true", "yes"},
             alert_repeat_interval_seconds=int(os.getenv("ALERT_REPEAT_INTERVAL_SECONDS", "0")),
+            alert_backoff_multiplier=float(os.getenv("ALERT_BACKOFF_MULTIPLIER", "1.0")),
+            slack_webhook_url=optional("SLACK_WEBHOOK_URL"),
+            discord_webhook_url=optional("DISCORD_WEBHOOK_URL"),
         )
 
     def validate(self) -> None:
@@ -56,10 +62,14 @@ class Settings:
             raise RuntimeError("INGEST_API_KEY and ADMIN_API_KEY must be different")
         if not 1 <= self.smtp_port <= 65535:
             raise RuntimeError("SMTP_PORT must be between 1 and 65535")
-        if self.alert_repeat_interval_seconds != 0 and not 60 <= self.alert_repeat_interval_seconds <= 31_536_000:
+        if self.alert_repeat_interval_seconds != 0 and not (
+            60 <= self.alert_repeat_interval_seconds <= 31_536_000
+        ):
             raise RuntimeError(
                 "ALERT_REPEAT_INTERVAL_SECONDS must be 0 (once) or between 60 and 31536000"
             )
+        if not 1.0 <= self.alert_backoff_multiplier <= 10.0:
+            raise RuntimeError("ALERT_BACKOFF_MULTIPLIER must be between 1.0 and 10.0")
         if self.alert_email and not (self.smtp_host and self.smtp_from):
             raise RuntimeError("ALERT_EMAIL requires SMTP_HOST and SMTP_FROM")
         if bool(self.smtp_username) != bool(self.smtp_password):
@@ -81,6 +91,35 @@ class Settings:
                 or parsed.fragment
             ):
                 raise RuntimeError("ALLOWED_ORIGINS must contain exact HTTP(S) origins, not wildcards")
+        for provider, url in (
+            ("Slack", self.slack_webhook_url),
+            ("Discord", self.discord_webhook_url),
+        ):
+            if url:
+                _validate_webhook_url(provider, url)
 
     def prepare_database_directory(self) -> None:
         Path(self.database_path).expanduser().resolve().parent.mkdir(parents=True, exist_ok=True)
+
+
+def _validate_webhook_url(provider: str, url: str) -> None:
+    parsed = urlsplit(url)
+    if (
+        parsed.scheme != "https"
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+        or parsed.port not in {None, 443}
+        or len(url) > 2048
+    ):
+        raise RuntimeError(f"{provider} webhook URL must be an HTTPS URL without credentials or query")
+    if provider == "Slack":
+        valid = parsed.hostname == "hooks.slack.com" and parsed.path.startswith("/services/")
+    else:
+        valid = (
+            parsed.hostname in {"discord.com", "discordapp.com"}
+            and parsed.path.startswith("/api/webhooks/")
+        )
+    if not valid:
+        raise RuntimeError(f"Invalid {provider} webhook URL")

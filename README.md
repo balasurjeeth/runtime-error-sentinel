@@ -71,12 +71,63 @@ occurrence count. By default, SMTP sends one email for each new incident;
 repeat reports do not send more email. Set
 `ALERT_REPEAT_INTERVAL_SECONDS` to a value of at least 60 to enable reminder
 emails while the error continues to be reported. For example, `3600` permits
-at most one reminder per incident per hour. A reminder is triggered only when
-a new matching report arrives after that interval; this service does not run a
-timer to send reminders when the app is quiet. Only the first email includes
-the one-time approval link; reminders direct operators to the authenticated
-admin API. Ingest responses include
-`notifications_sent` so operators can see the alert count.
+at most one reminder per incident per hour when the backoff multiplier is 1.
+Set `ALERT_BACKOFF_MULTIPLIER` above `1` to increase the wait between alerts
+exponentially. For example, a 60-second base and multiplier `2` wait 120 seconds
+after the first alert, 240 seconds after the next, then 480, capped at one year.
+The exponent is capped at 10 and effective intervals are capped at one year.
+A reminder is triggered only when a new matching report arrives after its wait;
+there is no timer while the app is quiet. Reminder emails include the count
+since the previous alert and the lifetime total. Only the first email includes
+the read-only incident link; reminders direct owners to the authenticated API.
+Ingest responses include `notifications_sent` and `occurrences_since_last_alert`.
+The `ALERT_REPEAT_INTERVAL_SECONDS` environment variable sets the default
+owner's base cadence; additional owners can choose their own base cadence and
+backoff multiplier when provisioned.
+
+## Multiple owners
+
+The configured `INGEST_API_KEY` and `ADMIN_API_KEY` bootstrap the default owner.
+The admin key is the platform provisioning key and is also scoped to the default
+owner when it reads or approves incidents. Use it only from a trusted operator
+environment. After SMTP is configured, provision each additional owner with a
+Separate notification destinations and optional reminder settings:
+
+```http
+POST /v1/users
+X-Admin-Key: your-platform-admin-key
+Content-Type: application/json
+
+{"display_name":"Payments team","email":"payments@example.com","alert_repeat_interval_seconds":3600,"alert_backoff_multiplier":2.0,"slack_webhook_url":"https://hooks.slack.com/services/T00000000/B00000000/secret"}
+```
+
+At least one destination is required: `email`, `slack_webhook_url`, and/or
+`discord_webhook_url`. Email requires SMTP configuration. Webhook URLs are
+restricted to HTTPS Slack/Discord webhook endpoints. The response contains a
+new `ingest_api_key` and `admin_api_key`; save them securely because they are
+shown only once. Webhook URLs are treated as secrets, stored in the service
+database, and never returned by APIs after provisioning; protect the persistent
+database disk accordingly.
+Put the ingest key in that owner's
+browser/server reporter and keep their admin key server-side. The platform key
+can list owners with `GET /v1/users`; it cannot read every tenant's incidents
+through the incident API. Each owner admin key lists, reads, and approves only
+that owner's incidents. Incident deduplication and reminder cadence are scoped
+per owner, and each owner's alerts go to their configured email. SMTP transport
+settings are shared by all owners.
+Applications using an owner's ingest key can report failures and thereby notify
+that owner; the reporting user does not gain approval rights. Email recipients
+can inspect the read-only incident link, but only the owner can approve or reject
+with their admin key.
+An upgrade migrates existing incidents and notification history to the default
+owner, preserving the original single-owner data.
+
+Owners can manage an incident using `POST /v1/errors/INCIDENT_ID/status` with
+their admin key and `{"status":"resolved"}`, `{"status":"muted"}`, or
+`{"status":"open"}`. Resolved incidents automatically reopen on the next
+matching report, reset their backoff, and immediately send a `[REGRESSION]`
+alert. Muted incidents continue counting reports but suppress notifications
+until the owner opens them again.
 
 ## Inspect and approve
 
@@ -90,10 +141,9 @@ curl.exe -H "X-Admin-Key: $env:ADMIN_API_KEY" http://127.0.0.1:8000/v1/errors/IN
 
 Each incident includes a deterministic, heuristic suggestion (not an AI
 diagnosis), an occurrence count, notification state, and an approval state. If
-`PUBLIC_BASE_URL` is configured, an email includes a link to a confirmation page.
-The page does not change anything on `GET`; the owner must select **Approve** or
-**Reject** and submit the form. Alternatively, an authenticated operator can
-explicitly approve or reject with:
+`PUBLIC_BASE_URL` is configured, an email includes a read-only incident link.
+That link cannot approve or reject anything. Only an owner with that tenant's
+admin key can decide through the API:
 
 ```http
 POST /v1/errors/INCIDENT_ID/approval
@@ -105,28 +155,32 @@ Content-Type: application/json
 
 Approval records consent only. This MVP does not modify source code, deploy
 changes, or run commands. An engineer still applies and verifies an approved
-suggestion. Approval links are incident-scoped and expire after seven days.
+suggestion. Read-only email links are incident-scoped and expire after seven days.
 
 ## Configuration
 
 | Variable | Required | Purpose |
 |---|---:|---|
-| `INGEST_API_KEY` | Yes | Public/write-only browser and server reporting credential |
-| `ADMIN_API_KEY` | Yes | Private credential for incident and approval APIs |
+| `INGEST_API_KEY` | Yes | Default owner's public/write-only browser and server reporting credential |
+| `ADMIN_API_KEY` | Yes | Default owner admin key and trusted platform provisioning key |
 | `DATABASE_PATH` | No | SQLite file path; defaults to `./data/errors.db` |
 | `ALLOWED_ORIGINS` | No | Comma-separated exact browser origins; empty disables CORS |
 | `PUBLIC_BASE_URL` | For email links | Public service URL, with no trailing slash |
-| `ALERT_EMAIL` | No | Recipient for new-incident email alerts |
+| `ALERT_EMAIL` | No | Default owner's recipient for new-incident email alerts |
 | `SMTP_HOST` | With `ALERT_EMAIL` | SMTP server |
 | `SMTP_PORT` | No | SMTP port, defaults to `587` |
 | `SMTP_USERNAME` / `SMTP_PASSWORD` | No | Optional paired SMTP credentials |
 | `SMTP_FROM` | With `ALERT_EMAIL` | Sender email address |
 | `SMTP_USE_SSL` | No | Use implicit TLS (usually port 465); otherwise STARTTLS is required |
-| `ALERT_REPEAT_INTERVAL_SECONDS` | No | `0` sends once per incident (default); otherwise reminder cadence, 60 seconds to 1 year |
+| `ALERT_REPEAT_INTERVAL_SECONDS` | No | Default owner's cadence: `0` sends once per incident; otherwise 60 seconds to 1 year. Additional owners set this in `POST /v1/users`. |
+| `ALERT_BACKOFF_MULTIPLIER` | No | Default owner's exponential reminder multiplier, from `1.0` to `10.0` (default `1.0`); tenant owners can override at provisioning |
+| `SLACK_WEBHOOK_URL` | No | Default owner's HTTPS Slack incoming webhook |
+| `DISCORD_WEBHOOK_URL` | No | Default owner's HTTPS Discord webhook |
 
 Use separate, randomly generated API keys of at least 32 characters and store them as environment secrets.
 The service fails closed when either key is missing. SMTP failures are logged
-and exposed as `notification_status: "failed"`; the error itself is still stored.
+and exposed as `notification_status: "failed"`; a mix of successful and failed
+channels is reported as `"partial"`. Errors remain stored regardless of delivery.
 SQLite is suitable for a single service instance with a persistent disk. Back up
 the database and restrict disk and admin-key access.
 
@@ -157,7 +211,10 @@ successfully started the service.
 - `POST /v1/errors` — report an error (`X-Ingest-Key`)
 - `GET /v1/errors` and `GET /v1/errors/{id}` — inspect incidents (`X-Admin-Key`)
 - `POST /v1/errors/{id}/approval` — explicitly approve or reject (`X-Admin-Key`)
+- `POST /v1/errors/{id}/status` — resolve, mute, or reopen (`X-Admin-Key`)
+- `GET /v1/users` — list tenant owners (`X-Admin-Key`, platform key only)
+- `POST /v1/users` — provision a tenant owner (`X-Admin-Key`, platform key only)
 - `GET /approve/{id}#token=...` — confirmation page linked from email
-- `POST /approve/{id}` — submit the email-link decision
+- `POST /approve/{id}/details` — read-only incident details from the email link
 
 Run tests with `pytest`.

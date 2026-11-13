@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import replace
 from datetime import timedelta
 
 import pytest
 from fastapi.testclient import TestClient
 
+from sentinel.analysis import fingerprint
 from sentinel.config import Settings
 from sentinel.database import Database, timestamp, utc_now
 from sentinel.main import create_app
+from sentinel.notifications import _send_webhook, notify_new_incident
 
 
 def make_settings(database_path, **overrides):
@@ -27,6 +30,9 @@ def make_settings(database_path, **overrides):
         smtp_from=None,
         smtp_use_ssl=False,
         alert_repeat_interval_seconds=0,
+        alert_backoff_multiplier=1.0,
+        slack_webhook_url=None,
+        discord_webhook_url=None,
     )
     return replace(settings, **overrides)
 
@@ -96,7 +102,7 @@ def test_admin_approval_is_explicit_and_single_use(client):
     ).status_code == 404
 
 
-def test_email_approval_requires_post_and_consumes_token(client):
+def test_email_link_is_read_only_and_owner_key_is_required_to_approve(client):
     incident_id = report(client).json()["incident"]["id"]
     token = "this-is-a-long-test-approval-capability"
     database = client.app.state.database
@@ -114,16 +120,20 @@ def test_email_approval_requires_post_and_consumes_token(client):
     )
     assert details.status_code == 200
     assert details.json()["kind"] == "browser.error"
-    approved = client.post(
-        f"/approve/{incident_id}",
-        data={"token": token, "decision": "approve"},
-    )
-    assert approved.status_code == 200
-    assert "did not modify any code" in approved.text
+    assert "read-only" in page.text
+    assert "name=\"decision\"" not in page.text
+    assert client.app.state.database.get(incident_id)["approval_status"] == "pending"
     assert client.post(
         f"/approve/{incident_id}",
-        data={"token": token, "decision": "reject"},
-    ).status_code == 410
+        data={"token": token, "decision": "approve"},
+    ).status_code == 405
+    approved = client.post(
+        f"/v1/errors/{incident_id}/approval",
+        headers={"X-Admin-Key": "admin-test-key-for-unit-tests-only-32"},
+        json={"decision": "approve"},
+    )
+    assert approved.status_code == 200
+    assert approved.json()["approval_status"] == "approved"
 
 
 def test_repeat_notifications_obey_interval_and_require_new_reports(tmp_path, monkeypatch):
@@ -158,6 +168,7 @@ def test_repeat_notifications_obey_interval_and_require_new_reports(tmp_path, mo
         reminder = report(test_client)
         assert reminder.json()["incident"]["occurrences"] == 3
         assert reminder.json()["incident"]["notifications_sent"] == 2
+        assert reminder.json()["incident"]["last_alert_occurrences"] == 2
         assert len(sent) == 2
         assert sent[1][0] == incident_id
         assert sent[1][2] is None
@@ -165,6 +176,9 @@ def test_repeat_notifications_obey_interval_and_require_new_reports(tmp_path, mo
 
 def test_legacy_database_schema_is_migrated(tmp_path):
     database_path = tmp_path / "legacy.db"
+    legacy_fingerprint = hashlib.sha256(
+        "\n".join(value.strip().lower() for value in ("browser.error", "old error", "")).encode()
+    ).hexdigest()
     with Database(str(database_path)).connect() as connection:
         connection.execute(
             """
@@ -185,27 +199,469 @@ def test_legacy_database_schema_is_migrated(tmp_path):
             INSERT INTO incidents (
                 id, fingerprint, kind, message, proposal, first_seen, last_seen,
                 approval_token_hash, approval_expires_at, notification_status
-            ) VALUES ('legacy', 'fingerprint', 'browser.error', 'old error',
+            ) VALUES ('legacy', ?, 'browser.error', 'old error',
                 'inspect it', '2025-01-01T00:00:00+00:00', '2025-01-02T00:00:00+00:00',
                 'hash', '2025-01-09T00:00:00+00:00', 'sent')
-            """
+            """,
+            (legacy_fingerprint,),
         )
     database = Database(str(database_path))
     database.initialize()
     with database.connect() as connection:
         columns = {row["name"] for row in connection.execute("PRAGMA table_info(incidents)")}
         migrated = connection.execute(
-            "SELECT last_notification_attempt_at, notifications_sent FROM incidents WHERE id = 'legacy'"
+            """
+            SELECT last_notification_attempt_at, notifications_sent, status,
+                   backoff_count, occurrences_since_last_alert
+            FROM incidents WHERE id = 'legacy'
+            """
         ).fetchone()
-    assert {"last_notification_attempt_at", "notifications_sent"} <= columns
+    assert {
+        "last_notification_attempt_at", "notifications_sent", "status",
+        "backoff_count", "occurrences_since_last_alert",
+    } <= columns
     assert migrated["last_notification_attempt_at"] == "2025-01-02T00:00:00+00:00"
     assert migrated["notifications_sent"] == 1
+    assert migrated["status"] == "open"
+    assert migrated["backoff_count"] == 1
+    assert migrated["occurrences_since_last_alert"] == 1
+    existing, is_new, _, _ = database.record(
+        incident_id="new",
+        incident_fingerprint=fingerprint("browser.error", "old error", None),
+        kind="browser.error",
+        message="old error",
+        stack=None,
+        url=None,
+        environment=None,
+        release=None,
+        proposal="inspect it",
+        user_id="default",
+        alert_enabled=False,
+        alert_repeat_interval_seconds=0,
+        alert_backoff_multiplier=1.0,
+    )
+    assert existing["id"] == "legacy"
+    assert existing["occurrences"] == 2
+    assert not is_new
 
 
 def test_repeat_interval_rejects_spammy_values(tmp_path):
     settings = make_settings(tmp_path / "invalid.db", alert_repeat_interval_seconds=30)
     with pytest.raises(RuntimeError, match="ALERT_REPEAT_INTERVAL_SECONDS"):
         settings.validate()
+
+
+def test_tenants_have_isolated_incidents_and_credentials(tmp_path):
+    settings = make_settings(
+        tmp_path / "tenants.db",
+        smtp_host="smtp.example.test",
+        smtp_from="sentinel@example.test",
+    )
+    with TestClient(create_app(settings, Database(settings.database_path))) as test_client:
+        created = test_client.post(
+            "/v1/users",
+            headers={"X-Admin-Key": settings.admin_api_key},
+            json={
+                "display_name": "Second team",
+                "email": "second@example.test",
+                "alert_repeat_interval_seconds": 3600,
+                "alert_backoff_multiplier": 2.0,
+            },
+        )
+        assert created.status_code == 201
+        account = created.json()
+        assert len(account["ingest_api_key"]) >= 32
+        assert len(account["admin_api_key"]) >= 32
+
+        primary_incident = report(test_client).json()["incident"]
+        second_report = test_client.post(
+            "/v1/errors",
+            headers={"X-Ingest-Key": account["ingest_api_key"]},
+            json={
+                "kind": "browser.error",
+                "message": "TypeError: Cannot read properties of undefined",
+                "stack": "at render (https://app.test/app.js:1:2)",
+                "url": "https://app.test/items",
+            },
+        )
+        second_incident = second_report.json()["incident"]
+        assert primary_incident["id"] != second_incident["id"]
+        assert test_client.get(
+            "/v1/errors",
+            headers={"X-Admin-Key": settings.admin_api_key},
+        ).json()["incidents"][0]["id"] == primary_incident["id"]
+        assert test_client.get(
+            "/v1/errors",
+            headers={"X-Admin-Key": account["admin_api_key"]},
+        ).json()["incidents"][0]["id"] == second_incident["id"]
+        assert test_client.get(
+            f"/v1/errors/{primary_incident['id']}",
+            headers={"X-Admin-Key": account["admin_api_key"]},
+        ).status_code == 404
+        assert test_client.post(
+            f"/v1/errors/{primary_incident['id']}/approval",
+            headers={"X-Admin-Key": account["admin_api_key"]},
+            json={"decision": "approve"},
+        ).status_code == 404
+        assert test_client.post(
+            f"/v1/errors/{primary_incident['id']}/status",
+            headers={"X-Admin-Key": account["admin_api_key"]},
+            json={"status": "resolved"},
+        ).status_code == 404
+
+        users = test_client.get(
+            "/v1/users",
+            headers={"X-Admin-Key": settings.admin_api_key},
+        ).json()["users"]
+        assert len(users) == 2
+        assert all("ingest_api_key" not in user for user in users)
+        assert test_client.get(
+            "/v1/users",
+            headers={"X-Admin-Key": account["admin_api_key"]},
+        ).status_code == 401
+
+
+def test_new_tenant_alerts_route_to_their_owner(tmp_path, monkeypatch):
+    settings = make_settings(
+        tmp_path / "tenant-alerts.db",
+        alert_email="primary@example.test",
+        smtp_host="smtp.example.test",
+        smtp_from="sentinel@example.test",
+    )
+    notified_recipients = []
+
+    def fake_notify(user_settings, incident, token):
+        notified_recipients.append(
+            (
+                user_settings.alert_email,
+                user_settings.alert_repeat_interval_seconds,
+                user_settings.alert_backoff_multiplier,
+            )
+        )
+        return "sent"
+
+    monkeypatch.setattr("sentinel.main.notify_new_incident", fake_notify)
+    with TestClient(create_app(settings, Database(settings.database_path))) as test_client:
+        account = test_client.post(
+            "/v1/users",
+            headers={"X-Admin-Key": settings.admin_api_key},
+            json={
+                "display_name": "Second team",
+                "email": "second@example.test",
+                "alert_repeat_interval_seconds": 3600,
+                "alert_backoff_multiplier": 2.0,
+            },
+        ).json()
+        report(test_client)
+        tenant_headers = {"X-Ingest-Key": account["ingest_api_key"]}
+        tenant_payload = {"kind": "server.exception", "message": "KeyError: customer_id"}
+        first_tenant_report = test_client.post(
+            "/v1/errors",
+            headers=tenant_headers,
+            json=tenant_payload,
+        )
+        test_client.post("/v1/errors", headers=tenant_headers, json=tenant_payload)
+        assert len(notified_recipients) == 2
+        incident_id = first_tenant_report.json()["incident"]["id"]
+        with test_client.app.state.database.connect() as connection:
+            connection.execute(
+                "UPDATE incidents SET last_notification_attempt_at = ? WHERE id = ?",
+                (timestamp(utc_now() - timedelta(days=2)), incident_id),
+            )
+        test_client.post("/v1/errors", headers=tenant_headers, json=tenant_payload)
+
+    assert notified_recipients == [
+        ("primary@example.test", 0, 1.0),
+        ("second@example.test", 3600, 2.0),
+        ("second@example.test", 3600, 2.0),
+    ]
+
+
+def test_exponential_backoff_respects_escalating_interval(tmp_path, monkeypatch):
+    settings = make_settings(
+        tmp_path / "backoff.db",
+        alert_email="alerts@example.test",
+        smtp_host="smtp.example.test",
+        smtp_from="sentinel@example.test",
+        alert_repeat_interval_seconds=60,
+        alert_backoff_multiplier=2.0,
+    )
+    sent = []
+    monkeypatch.setattr(
+        "sentinel.main.notify_new_incident",
+        lambda config, incident, token: sent.append(incident["alert_occurrences"]) or "sent",
+    )
+    with TestClient(create_app(settings, Database(settings.database_path))) as test_client:
+        incident_id = report(test_client).json()["incident"]["id"]
+        db = test_client.app.state.database
+        with db.connect() as connection:
+            connection.execute(
+                "UPDATE incidents SET last_notification_attempt_at = ? WHERE id = ?",
+                (timestamp(utc_now() - timedelta(seconds=61)), incident_id),
+            )
+        report(test_client)
+        assert len(sent) == 1
+
+        with db.connect() as connection:
+            connection.execute(
+                "UPDATE incidents SET last_notification_attempt_at = ? WHERE id = ?",
+                (timestamp(utc_now() - timedelta(seconds=121)), incident_id),
+            )
+        reminder = report(test_client).json()["incident"]
+        assert len(sent) == 2
+        assert reminder["notifications_sent"] == 2
+        assert reminder["backoff_count"] == 2
+        assert reminder["occurrences_since_last_alert"] == 0
+
+
+def test_stale_notification_claim_is_retried(tmp_path, monkeypatch):
+    settings = make_settings(
+        tmp_path / "stale-claim.db",
+        alert_email="alerts@example.test",
+        smtp_host="smtp.example.test",
+        smtp_from="sentinel@example.test",
+    )
+    attempts = []
+    monkeypatch.setattr(
+        "sentinel.main.notify_new_incident",
+        lambda config, incident, token: attempts.append(incident["id"]) or "sent",
+    )
+    with TestClient(create_app(settings, Database(settings.database_path))) as test_client:
+        incident_id = report(test_client).json()["incident"]["id"]
+        with test_client.app.state.database.connect() as connection:
+            connection.execute(
+                """
+                UPDATE incidents
+                SET notification_status = 'sending', last_notification_attempt_at = ?
+                WHERE id = ?
+                """,
+                (timestamp(utc_now() - timedelta(minutes=3)), incident_id),
+            )
+        report(test_client)
+    assert attempts == [incident_id, incident_id]
+
+
+def test_resolved_incident_reopens_as_regression_and_resets_backoff(tmp_path, monkeypatch):
+    settings = make_settings(
+        tmp_path / "regression.db",
+        alert_email="alerts@example.test",
+        smtp_host="smtp.example.test",
+        smtp_from="sentinel@example.test",
+        alert_repeat_interval_seconds=60,
+        alert_backoff_multiplier=2.0,
+    )
+    alerts = []
+
+    def fake_notify(config, incident, token):
+        alerts.append(incident["regression_alert"])
+        return "sent"
+
+    monkeypatch.setattr("sentinel.main.notify_new_incident", fake_notify)
+    with TestClient(create_app(settings, Database(settings.database_path))) as test_client:
+        incident_id = report(test_client).json()["incident"]["id"]
+        assert test_client.post(
+            f"/v1/errors/{incident_id}/status",
+            headers={"X-Admin-Key": settings.admin_api_key},
+            json={"status": "resolved"},
+        ).json()["status"] == "resolved"
+        regression = report(test_client).json()["incident"]
+        assert regression["status"] == "open"
+        assert regression["notifications_sent"] == 2
+        assert regression["backoff_count"] == 1
+        assert alerts == [False, True]
+
+        assert test_client.post(
+            f"/v1/errors/{incident_id}/status",
+            headers={"X-Admin-Key": settings.admin_api_key},
+            json={"status": "muted"},
+        ).status_code == 200
+        report(test_client)
+        assert len(alerts) == 2
+        assert test_client.post(
+            f"/v1/errors/{incident_id}/status",
+            headers={"X-Admin-Key": "admin-test-key-for-unit-tests-only-32"},
+            json={"status": "open"},
+        ).status_code == 200
+        report(test_client)
+        assert alerts == [False, True, False]
+        assert test_client.post(
+            f"/v1/errors/{incident_id}/status",
+            headers={"X-Admin-Key": "wrong-admin-key"},
+            json={"status": "resolved"},
+        ).status_code == 401
+
+
+def test_webhook_delivers_digest_content(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_send(provider, url, text):
+        calls.append((provider, url, text))
+        return True
+
+    monkeypatch.setattr("sentinel.notifications._send_webhook", fake_send)
+    settings = make_settings(
+        tmp_path / "webhook.db",
+        slack_webhook_url="https://hooks.slack.com/services/T00000000/B00000000/secret",
+    )
+    incident = {
+        "id": "incident-1",
+        "kind": "browser.error",
+        "message": "TypeError",
+        "proposal": "Inspect the stack",
+        "occurrences": 20,
+        "notifications_sent": 1,
+        "alert_occurrences": 7,
+        "alert_total_occurrences": 20,
+        "regression_alert": False,
+    }
+    assert notify_new_incident(settings, incident, None) == "sent"
+    assert calls[0][0] == "slack"
+    assert "Seen 7 times since last alert (Total: 20)" in calls[0][2]
+
+
+def test_email_reminder_subject_and_body_include_digest(tmp_path, monkeypatch):
+    sent_messages = []
+
+    class FakeSMTP:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def ehlo(self):
+            pass
+
+        def starttls(self, **kwargs):
+            pass
+
+        def send_message(self, message):
+            sent_messages.append(message)
+
+    monkeypatch.setattr("sentinel.notifications.smtplib.SMTP", FakeSMTP)
+    settings = make_settings(
+        tmp_path / "email-digest.db",
+        alert_email="alerts@example.test",
+        smtp_host="smtp.example.test",
+        smtp_from="sentinel@example.test",
+    )
+    incident = {
+        "id": "incident-1",
+        "kind": "browser.error",
+        "message": "TypeError",
+        "proposal": "Inspect the stack",
+        "occurrences": 20,
+        "notifications_sent": 2,
+        "alert_occurrences": 7,
+        "alert_total_occurrences": 20,
+        "regression_alert": False,
+    }
+    assert notify_new_incident(settings, incident, None) == "sent"
+    digest = "Seen 7 times since last alert (Total: 20)"
+    assert digest in sent_messages[0]["Subject"]
+    assert digest in sent_messages[0].get_content()
+    incident["regression_alert"] = True
+    assert notify_new_incident(settings, incident, None) == "sent"
+    assert "[REGRESSION]" in sent_messages[1]["Subject"]
+
+
+def test_webhook_payloads_prevent_chat_mentions_and_use_expected_shapes(monkeypatch):
+    payloads = []
+
+    class FakeResponse:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            assert timeout == 10
+            payloads.append(json.loads(request.data))
+            return FakeResponse()
+
+    monkeypatch.setattr(
+        "sentinel.notifications.build_opener",
+        lambda redirect_handler: FakeOpener(),
+    )
+    assert _send_webhook(
+        "slack",
+        "https://hooks.slack.com/services/T/B/secret",
+        "Potential mention <!channel>",
+    )
+    assert payloads[0]["mrkdwn"] is False
+    assert payloads[0]["parse"] == "none"
+    assert "&lt;!channel&gt;" in payloads[0]["text"]
+    assert _send_webhook(
+        "discord",
+        "https://discord.com/api/webhooks/123/secret",
+        "Potential mention @everyone",
+    )
+    assert payloads[1]["allowed_mentions"] == {"parse": []}
+
+
+def test_user_creation_requires_smtp_and_valid_reminder(tmp_path):
+    settings = make_settings(tmp_path / "no-smtp.db")
+    with TestClient(create_app(settings, Database(settings.database_path))) as test_client:
+        assert test_client.post(
+            "/v1/users",
+            headers={"X-Admin-Key": settings.admin_api_key},
+            json={"display_name": "Second team", "email": "second@example.test"},
+        ).status_code == 503
+        assert test_client.post(
+            "/v1/users",
+            headers={"X-Admin-Key": settings.admin_api_key},
+            json={
+                "display_name": "Second team",
+                "email": "second@example.test",
+                "alert_repeat_interval_seconds": 30,
+            },
+        ).status_code == 422
+
+
+def test_webhook_only_owner_can_be_provisioned_without_email(tmp_path):
+    settings = make_settings(tmp_path / "webhook-only.db")
+    with TestClient(create_app(settings, Database(settings.database_path))) as test_client:
+        created = test_client.post(
+            "/v1/users",
+            headers={"X-Admin-Key": settings.admin_api_key},
+            json={
+                "display_name": "Chat alerts",
+                "slack_webhook_url": "https://hooks.slack.com/services/T00000000/B00000000/secret",
+            },
+        )
+        assert created.status_code == 201
+        account = created.json()
+        assert account["slack_webhook_configured"] is True
+        assert "slack_webhook_url" not in account
+        users = test_client.get(
+            "/v1/users",
+            headers={"X-Admin-Key": settings.admin_api_key},
+        ).json()["users"]
+        second_user = next(user for user in users if user["id"] == account["id"])
+        assert second_user["slack_webhook_configured"] is True
+        assert "slack_webhook_url" not in second_user
+        assert test_client.post(
+            "/v1/users",
+            headers={"X-Admin-Key": settings.admin_api_key},
+            json={
+                "display_name": "Invalid endpoint",
+                "slack_webhook_url": "https://attacker.example/collect",
+            },
+        ).status_code == 422
+
+
+def test_default_backoff_multiplier_is_validated():
+    settings = make_settings("not-opened.db", alert_backoff_multiplier=1.0)
+    settings.validate()
+    with pytest.raises(RuntimeError, match="ALERT_BACKOFF_MULTIPLIER"):
+        replace(settings, alert_backoff_multiplier=10.1).validate()
 
 
 def test_invalid_report_and_request_size_are_rejected(client):
