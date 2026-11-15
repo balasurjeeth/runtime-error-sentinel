@@ -50,9 +50,22 @@ disclosures to your users.
 
 After `RuntimeErrorSentinel.init()` runs, browser reporting stays active for
 that page until it is unloaded or `RuntimeErrorSentinel.destroy()` is called.
-Each captured event is submitted once; the server groups matching errors into
-one incident. This is continuous event reporting while the app is running, not
-a background browser process or a code debugger.
+The browser client keeps a bounded in-memory cache and suppresses matching
+reports for 10 seconds per tab, limiting event-handler error storms before
+network requests are made. The cache is cleared when monitoring is initialized
+or destroyed. It trims oversized reports and omits the page URL's query and
+fragment; each request body is capped at 16 KiB. Reports use authenticated
+`fetch` with `keepalive: true`, allowing an in-flight request to continue
+during page teardown. `sendBeacon` cannot attach the required `X-Ingest-Key`
+header, so it is not used; unload delivery remains best-effort and is not
+guaranteed by browsers.
+
+The server groups matching errors into one incident. Fingerprints normalize
+URL query strings/fragments, common content hashes in asset filenames, UUIDs,
+and ISO or Unix timestamps in messages and the leading stack frames. The
+original message and stack are retained for diagnosis. This is continuous event
+reporting while the app is running, not a background browser process or a code
+debugger.
 
 Server applications can submit the same JSON format directly:
 
@@ -217,4 +230,5 @@ successfully started the service.
 - `GET /approve/{id}#token=...` — confirmation page linked from email
 - `POST /approve/{id}/details` — read-only incident details from the email link
 
-Run tests with `pytest`.
+Run the Python tests with `pytest`. With Node.js installed, run the browser
+client tests with `node --test tests/runtime-error-sentinel.test.js`.

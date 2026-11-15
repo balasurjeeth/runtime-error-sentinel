@@ -73,6 +73,48 @@ def test_ingestion_deduplicates_and_removes_url_query_and_fragment(client):
     assert first_incident["notification_status"] == "disabled"
 
 
+def test_fingerprint_ignores_volatile_urls_uuids_and_timestamps():
+    first = fingerprint(
+        "browser.error",
+        "Failed https://cdn.example/app.a1b2c3d4.js?v=123 "
+        "for 550e8400-e29b-41d4-a716-446655440000 at 2026-11-15T19:49:00.813Z",
+        "at render (https://cdn.example/app.a1b2c3d4.js?v=abc:12:34)",
+    )
+    second = fingerprint(
+        "browser.error",
+        "Failed https://cdn.example/app.fedcba98.js?v=456 "
+        "for 6ba7b810-9dad-41d1-80b4-00c04fd430c8 at 2026-11-16T08:01:02Z",
+        "at render (https://cdn.example/app.fedcba98.js?cache=xyz:12:34)",
+    )
+    assert first == second
+    assert fingerprint("server.exception", "event at 1794772140", None) == fingerprint(
+        "server.exception", "event at 1794864062", None
+    )
+
+
+def test_reports_with_volatile_identifiers_share_an_incident(client):
+    headers = {"X-Ingest-Key": "ingest-test-key-for-unit-tests-only-32"}
+    reports = [
+        {
+            "kind": "browser.error",
+            "message": "Failed for 550e8400-e29b-41d4-a716-446655440000 at 2026-11-15T19:49:00Z",
+            "stack": "at render (https://cdn.example/app.a1b2c3d4.js?v=123:12:34)",
+        },
+        {
+            "kind": "browser.error",
+            "message": "Failed for 6ba7b810-9dad-41d1-80b4-00c04fd430c8 at 2026-11-16T08:01:02Z",
+            "stack": "at render (https://cdn.example/app.fedcba98.js?cache=456:12:34)",
+        },
+    ]
+    first = client.post("/v1/errors", headers=headers, json=reports[0])
+    second = client.post("/v1/errors", headers=headers, json=reports[1])
+    assert first.status_code == second.status_code == 202
+    assert first.json()["created"] is True
+    assert second.json()["created"] is False
+    assert first.json()["incident"]["id"] == second.json()["incident"]["id"]
+    assert second.json()["incident"]["occurrences"] == 2
+
+
 def test_ingestion_key_cannot_read_or_approve_incidents(client):
     incident_id = report(client).json()["incident"]["id"]
     assert client.get(
