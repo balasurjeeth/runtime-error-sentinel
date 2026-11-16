@@ -6,7 +6,7 @@ import secrets
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 
 def utc_now() -> datetime:
@@ -20,8 +20,9 @@ def timestamp(value: datetime) -> str:
 class Database:
     NOTIFICATION_CLAIM_TIMEOUT_SECONDS = 120
 
-    def __init__(self, path: str):
+    def __init__(self, path: str, now_fn: Callable[[], datetime] = utc_now):
         self.path = str(Path(path).expanduser())
+        self.now_fn = now_fn
 
     def connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.path, timeout=10)
@@ -102,7 +103,7 @@ class Database:
                     alert_backoff_multiplier,
                     slack_webhook_url,
                     discord_webhook_url,
-                    timestamp(utc_now()),
+                    timestamp(self.now_fn()),
                 ),
             )
             connection.execute(
@@ -243,7 +244,7 @@ class Database:
                     alert_backoff_multiplier,
                     slack_webhook_url,
                     discord_webhook_url,
-                    timestamp(utc_now()),
+                    timestamp(self.now_fn()),
                 ),
             )
         return {
@@ -303,7 +304,7 @@ class Database:
         alert_repeat_interval_seconds: int,
         alert_backoff_multiplier: float,
     ) -> tuple[dict[str, Any], bool, str | None, bool]:
-        now = utc_now()
+        now = self.now_fn()
         token = secrets.token_urlsafe(32)
         token_hash = hashlib.sha256(token.encode()).hexdigest()
         expires = timestamp(now + timedelta(days=7))
@@ -426,7 +427,7 @@ class Database:
                     WHERE id = ?
                     """,
                     (
-                        status, timestamp(utc_now()), alert_occurrences,
+                        status, timestamp(self.now_fn()), alert_occurrences,
                         alert_occurrences, incident_id,
                     ),
                 )
@@ -441,7 +442,7 @@ class Database:
                         END
                     WHERE id = ?
                     """,
-                    (status, status, timestamp(utc_now()), incident_id),
+                    (status, status, timestamp(self.now_fn()), incident_id),
                 )
 
     def update_status(self, incident_id: str, user_id: str, status: str) -> bool:
@@ -495,7 +496,7 @@ class Database:
             return "already_decided"
         if not hmac.compare_digest(row["approval_token_hash"], digest):
             return "invalid"
-        if row["approval_expires_at"] < timestamp(utc_now()):
+        if row["approval_expires_at"] < timestamp(self.now_fn()):
             return "expired"
         return "ok"
 
