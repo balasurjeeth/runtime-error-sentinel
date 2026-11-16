@@ -2,17 +2,30 @@ from __future__ import annotations
 
 import hashlib
 import json
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
+from threading import Barrier, Lock
 
 import pytest
 from fastapi.testclient import TestClient
 
 from sentinel.analysis import fingerprint
 from sentinel.config import Settings
-from sentinel.database import Database, timestamp, utc_now
+from sentinel.database import Database, timestamp
 from sentinel.main import create_app
 from sentinel.notifications import _send_webhook, notify_new_incident
+
+
+class FakeClock:
+    def __init__(self):
+        self.current = datetime(2026, 11, 16, 12, 0, tzinfo=timezone.utc)
+
+    def __call__(self):
+        return self.current
+
+    def advance(self, **delta):
+        self.current += timedelta(**delta)
 
 
 def make_settings(database_path, **overrides):
@@ -179,6 +192,7 @@ def test_email_link_is_read_only_and_owner_key_is_required_to_approve(client):
 
 
 def test_repeat_notifications_obey_interval_and_require_new_reports(tmp_path, monkeypatch):
+    clock = FakeClock()
     settings = make_settings(
         tmp_path / "reminders.db",
         alert_email="alerts@example.test",
@@ -193,20 +207,15 @@ def test_repeat_notifications_obey_interval_and_require_new_reports(tmp_path, mo
         return "sent"
 
     monkeypatch.setattr("sentinel.main.notify_new_incident", fake_notify)
-    with TestClient(create_app(settings, Database(settings.database_path))) as test_client:
+    database = Database(settings.database_path, now_fn=clock)
+    with TestClient(create_app(settings, database)) as test_client:
         first = report(test_client)
         incident_id = first.json()["incident"]["id"]
         assert first.json()["incident"]["notifications_sent"] == 1
         assert report(test_client).json()["incident"]["notifications_sent"] == 1
         assert len(sent) == 1
 
-        with test_client.app.state.database.connect() as connection:
-            old_attempt = timestamp(utc_now() - timedelta(days=1))
-            connection.execute(
-                "UPDATE incidents SET last_notification_attempt_at = ? WHERE id = ?",
-                (old_attempt, incident_id),
-            )
-
+        clock.advance(seconds=61)
         reminder = report(test_client)
         assert reminder.json()["incident"]["occurrences"] == 3
         assert reminder.json()["incident"]["notifications_sent"] == 2
@@ -214,6 +223,43 @@ def test_repeat_notifications_obey_interval_and_require_new_reports(tmp_path, mo
         assert len(sent) == 2
         assert sent[1][0] == incident_id
         assert sent[1][2] is None
+
+
+def test_concurrent_expired_incident_reports_send_one_reminder(tmp_path, monkeypatch):
+    clock = FakeClock()
+    settings = make_settings(
+        tmp_path / "concurrent-reminder.db",
+        alert_email="alerts@example.test",
+        smtp_host="smtp.example.test",
+        smtp_from="sentinel@example.test",
+        alert_repeat_interval_seconds=60,
+    )
+    sent = []
+    sent_lock = Lock()
+
+    def fake_notify(config, incident, token):
+        with sent_lock:
+            sent.append(incident["id"])
+        return "sent"
+
+    monkeypatch.setattr("sentinel.main.notify_new_incident", fake_notify)
+    database = Database(settings.database_path, now_fn=clock)
+    with TestClient(create_app(settings, database)) as test_client:
+        incident_id = report(test_client).json()["incident"]["id"]
+        clock.advance(seconds=61)
+        barrier = Barrier(10)
+        sends_before_concurrent_reports = len(sent)
+
+        def send_report(_):
+            barrier.wait()
+            return report(test_client)
+
+        with ThreadPoolExecutor(max_workers=10) as executor:
+            responses = list(executor.map(send_report, range(10)))
+
+        assert all(response.status_code == 202 for response in responses)
+        assert all(response.json()["incident"]["id"] == incident_id for response in responses)
+        assert len(sent) - sends_before_concurrent_reports == 1
 
 
 def test_legacy_database_schema_is_migrated(tmp_path):
@@ -364,6 +410,7 @@ def test_tenants_have_isolated_incidents_and_credentials(tmp_path):
 
 
 def test_new_tenant_alerts_route_to_their_owner(tmp_path, monkeypatch):
+    clock = FakeClock()
     settings = make_settings(
         tmp_path / "tenant-alerts.db",
         alert_email="primary@example.test",
@@ -383,7 +430,8 @@ def test_new_tenant_alerts_route_to_their_owner(tmp_path, monkeypatch):
         return "sent"
 
     monkeypatch.setattr("sentinel.main.notify_new_incident", fake_notify)
-    with TestClient(create_app(settings, Database(settings.database_path))) as test_client:
+    database = Database(settings.database_path, now_fn=clock)
+    with TestClient(create_app(settings, database)) as test_client:
         account = test_client.post(
             "/v1/users",
             headers={"X-Admin-Key": settings.admin_api_key},
@@ -397,19 +445,14 @@ def test_new_tenant_alerts_route_to_their_owner(tmp_path, monkeypatch):
         report(test_client)
         tenant_headers = {"X-Ingest-Key": account["ingest_api_key"]}
         tenant_payload = {"kind": "server.exception", "message": "KeyError: customer_id"}
-        first_tenant_report = test_client.post(
+        test_client.post(
             "/v1/errors",
             headers=tenant_headers,
             json=tenant_payload,
         )
         test_client.post("/v1/errors", headers=tenant_headers, json=tenant_payload)
         assert len(notified_recipients) == 2
-        incident_id = first_tenant_report.json()["incident"]["id"]
-        with test_client.app.state.database.connect() as connection:
-            connection.execute(
-                "UPDATE incidents SET last_notification_attempt_at = ? WHERE id = ?",
-                (timestamp(utc_now() - timedelta(days=2)), incident_id),
-            )
+        clock.advance(days=2)
         test_client.post("/v1/errors", headers=tenant_headers, json=tenant_payload)
 
     assert notified_recipients == [
@@ -420,6 +463,7 @@ def test_new_tenant_alerts_route_to_their_owner(tmp_path, monkeypatch):
 
 
 def test_exponential_backoff_respects_escalating_interval(tmp_path, monkeypatch):
+    clock = FakeClock()
     settings = make_settings(
         tmp_path / "backoff.db",
         alert_email="alerts@example.test",
@@ -433,30 +477,23 @@ def test_exponential_backoff_respects_escalating_interval(tmp_path, monkeypatch)
         "sentinel.main.notify_new_incident",
         lambda config, incident, token: sent.append(incident["alert_occurrences"]) or "sent",
     )
-    with TestClient(create_app(settings, Database(settings.database_path))) as test_client:
-        incident_id = report(test_client).json()["incident"]["id"]
-        db = test_client.app.state.database
-        with db.connect() as connection:
-            connection.execute(
-                "UPDATE incidents SET last_notification_attempt_at = ? WHERE id = ?",
-                (timestamp(utc_now() - timedelta(seconds=61)), incident_id),
-            )
+    database = Database(settings.database_path, now_fn=clock)
+    with TestClient(create_app(settings, database)) as test_client:
         report(test_client)
-        assert len(sent) == 1
-
-        with db.connect() as connection:
-            connection.execute(
-                "UPDATE incidents SET last_notification_attempt_at = ? WHERE id = ?",
-                (timestamp(utc_now() - timedelta(seconds=121)), incident_id),
-            )
-        reminder = report(test_client).json()["incident"]
+        clock.advance(seconds=121)
+        report(test_client)
         assert len(sent) == 2
-        assert reminder["notifications_sent"] == 2
-        assert reminder["backoff_count"] == 2
+
+        clock.advance(seconds=241)
+        reminder = report(test_client).json()["incident"]
+        assert len(sent) == 3
+        assert reminder["notifications_sent"] == 3
+        assert reminder["backoff_count"] == 3
         assert reminder["occurrences_since_last_alert"] == 0
 
 
 def test_stale_notification_claim_is_retried(tmp_path, monkeypatch):
+    clock = FakeClock()
     settings = make_settings(
         tmp_path / "stale-claim.db",
         alert_email="alerts@example.test",
@@ -468,7 +505,8 @@ def test_stale_notification_claim_is_retried(tmp_path, monkeypatch):
         "sentinel.main.notify_new_incident",
         lambda config, incident, token: attempts.append(incident["id"]) or "sent",
     )
-    with TestClient(create_app(settings, Database(settings.database_path))) as test_client:
+    database = Database(settings.database_path, now_fn=clock)
+    with TestClient(create_app(settings, database)) as test_client:
         incident_id = report(test_client).json()["incident"]["id"]
         with test_client.app.state.database.connect() as connection:
             connection.execute(
@@ -477,8 +515,9 @@ def test_stale_notification_claim_is_retried(tmp_path, monkeypatch):
                 SET notification_status = 'sending', last_notification_attempt_at = ?
                 WHERE id = ?
                 """,
-                (timestamp(utc_now() - timedelta(minutes=3)), incident_id),
+                (timestamp(clock()), incident_id),
             )
+        clock.advance(seconds=121)
         report(test_client)
     assert attempts == [incident_id, incident_id]
 
