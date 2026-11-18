@@ -83,20 +83,21 @@ error kind, message, and top three stack frames share an incident and increment
 its occurrence count. Fingerprints strip numeric IDs, UUIDs, timestamps, hex
 addresses, URL query/fragment values, and common asset hashes before hashing;
 stored diagnostic messages and stack traces remain unchanged. By default, SMTP
-sends one email for each new incident;
-repeat reports do not send more email. Set
-`ALERT_REPEAT_INTERVAL_SECONDS` to a value of at least 60 to enable reminder
-emails while the error continues to be reported. For example, `3600` permits
-at most one reminder per incident per hour when the backoff multiplier is 1.
-Set `ALERT_BACKOFF_MULTIPLIER` above `1` to increase the wait between alerts
-exponentially. For example, a 60-second base and multiplier `2` wait 120 seconds
-after the first alert, 240 seconds after the next, then 480, capped at one year.
-The exponent is capped at 10 and effective intervals are capped at one year.
-A reminder is triggered only when a new matching report arrives after its wait;
-there is no timer while the app is quiet. Reminder emails include the count
-since the previous alert and the lifetime total. Only the first email includes
-the read-only incident link; reminders direct owners to the authenticated API.
-Ingest responses include `notifications_sent` and `occurrences_since_last_alert`.
+or the configured webhooks send alerts for new incidents. Repeat reports are
+throttled with exponential backoff and stable per-incident jitter. Set
+`ALERT_REPEAT_INTERVAL_SECONDS` to at least 60 to enable cadence reminders.
+The multiplier defaults to `2.0`: with a five-minute base, the first reminder
+is approximately five minutes later, then intervals double to 10, 20, and 40
+minutes, capped at 24 hours. A deterministic +/-10% jitter staggers incidents;
+`alert_count` increments for successful follow-up alerts and resets on
+regression. The count is capped in exponent calculation to avoid overflow.
+A reminder fires only on a new report after its delay; there is no timer while
+the app is quiet. Reminder messages include occurrences since the prior alert
+and the lifetime total. A high-rate incident also triggers a velocity alert
+when its occurrence rate exceeds the configured rolling threshold, defaulting
+to more than 50 events in 60 seconds. Velocity alerts are deduplicated and use
+the backoff window for repeated spikes. Ingest responses include `alert_count`,
+`notifications_sent`, and `occurrences_since_last_alert`.
 The `ALERT_REPEAT_INTERVAL_SECONDS` environment variable sets the default
 owner's base cadence; additional owners can choose their own base cadence and
 backoff multiplier when provisioned.
@@ -117,13 +118,14 @@ Content-Type: application/json
 {"display_name":"Payments team","email":"payments@example.com","alert_repeat_interval_seconds":3600,"alert_backoff_multiplier":2.0,"slack_webhook_url":"https://hooks.slack.com/services/T00000000/B00000000/secret"}
 ```
 
-At least one destination is required: `email`, `slack_webhook_url`, and/or
-`discord_webhook_url`. Email requires SMTP configuration. Webhook URLs are
-restricted to HTTPS Slack/Discord webhook endpoints. The response contains a
-new `ingest_api_key` and `admin_api_key`; save them securely because they are
-shown only once. Webhook URLs are treated as secrets, stored in the service
-database, and never returned by APIs after provisioning; protect the persistent
-database disk accordingly.
+At least one destination is required: `email`, `slack_webhook_url`,
+`discord_webhook_url`, a Telegram `telegram_bot_token` plus `telegram_chat_id`,
+or a `generic_webhook_url`. Email requires SMTP configuration. Provider URLs
+must use HTTPS; generic webhooks reject local/private addresses at send time.
+The response contains a new `ingest_api_key` and `admin_api_key`; save them
+securely because they are shown only once. Webhook URLs and Telegram credentials
+are treated as secrets, stored in the service database, and never returned by
+APIs after provisioning; protect the persistent database disk accordingly.
 Put the ingest key in that owner's
 browser/server reporter and keep their admin key server-side. The platform key
 can list owners with `GET /v1/users`; it cannot read every tenant's incidents
@@ -192,14 +194,22 @@ suggestion. Read-only email links are incident-scoped and expire after seven day
 | `SMTP_FROM` | With `ALERT_EMAIL` | Sender email address |
 | `SMTP_USE_SSL` | No | Use implicit TLS (usually port 465); otherwise STARTTLS is required |
 | `ALERT_REPEAT_INTERVAL_SECONDS` | No | Default owner's cadence: `0` sends once per incident; otherwise 60 seconds to 1 year. Additional owners set this in `POST /v1/users`. |
-| `ALERT_BACKOFF_MULTIPLIER` | No | Default owner's exponential reminder multiplier, from `1.0` to `10.0` (default `1.0`); tenant owners can override at provisioning |
+| `ALERT_BACKOFF_MULTIPLIER` | No | Exponential reminder multiplier, from `1.0` to `10.0` (default `2.0`); tenant owners can override at provisioning |
 | `SLACK_WEBHOOK_URL` | No | Default owner's HTTPS Slack incoming webhook |
 | `DISCORD_WEBHOOK_URL` | No | Default owner's HTTPS Discord webhook |
+| `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | No | Paired Telegram bot credentials for the default owner |
+| `GENERIC_WEBHOOK_URL` | No | Default owner's public HTTPS JSON webhook |
+| `VELOCITY_ALERT_THRESHOLD` | No | Number of events in the rolling window that triggers a spike alert (default `50`; alert fires above the threshold) |
+| `VELOCITY_ALERT_WINDOW_SECONDS` | No | Rolling velocity window in seconds (default `60`; maximum `3600`) |
 
 Use separate, randomly generated API keys of at least 32 characters and store them as environment secrets.
-The service fails closed when either key is missing. SMTP failures are logged
-and exposed as `notification_status: "failed"`; a mix of successful and failed
-channels is reported as `"partial"`. Errors remain stored regardless of delivery.
+The service fails closed when either key is missing. Notification failures are
+logged and exposed as `notification_status: "failed"`; a mix of successful and
+failed channels is reported as `"partial"`. Webhook deliveries retry up to three times
+on network errors, HTTP 429, and server errors. Every channel attempt records
+its attempt number, delivery result, and HTTP status (when applicable) in
+`alert_deliveries`; inspect these owner-scoped records with
+`GET /v1/errors/{id}/deliveries`. Errors remain stored regardless of delivery.
 SQLite is suitable for a single service instance with a persistent disk. Back up
 the database and restrict disk and admin-key access.
 
@@ -209,8 +219,11 @@ Browser monitoring starts when the snippet is initialized on each page and
 stops when that page unloads. Ingestion, deduplication, and heuristic
 suggestions happen during each report request. SMTP delivery is attempted for
 new incidents (and due reminders) as part of that request; SMTP socket
-operations use a 10-second timeout. Notification failures are recorded rather
-than discarding the incident. The database has no automatic incident-retention
+operations use a 10-second timeout. Webhook requests also use a 10-second
+timeout per attempt and may retry three times; configured channels are called
+sequentially, so the reporting request waits for the notification attempts to
+finish. Notification failures are recorded rather than discarding the incident.
+The database has no automatic incident-retention
 policy, so stored incidents remain until an operator manages the database or
 configures external retention.
 
@@ -229,6 +242,7 @@ successfully started the service.
 - `GET /healthz` — readiness check
 - `POST /v1/errors` — report an error (`X-Ingest-Key`)
 - `GET /v1/errors` and `GET /v1/errors/{id}` — inspect incidents (`X-Admin-Key`)
+- `GET /v1/errors/{id}/deliveries` — inspect channel delivery attempts (`X-Admin-Key`)
 - `POST /v1/errors/{id}/approval` — explicitly approve or reject (`X-Admin-Key`)
 - `POST /v1/errors/{id}/status` — open, acknowledge, resolve, or ignore (`X-Admin-Key`)
 - `GET /v1/users` — list tenant owners (`X-Admin-Key`, platform key only)

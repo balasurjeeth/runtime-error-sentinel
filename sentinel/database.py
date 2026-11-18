@@ -21,6 +21,7 @@ def timestamp(value: datetime) -> str:
 
 class Database:
     NOTIFICATION_CLAIM_TIMEOUT_SECONDS = 120
+    MAX_ALERT_INTERVAL_SECONDS = 86_400
 
     def __init__(self, path: str, now_fn: Callable[[], datetime] = utc_now):
         self.path = str(Path(path).expanduser())
@@ -35,6 +36,24 @@ class Database:
     def _key_hash(key: str) -> str:
         return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
+    @classmethod
+    def _reminder_interval(
+        cls,
+        incident_fingerprint: str,
+        alert_count: int,
+        base_interval: int,
+        multiplier: float,
+    ) -> float:
+        raw_interval = min(
+            base_interval * (multiplier ** min(alert_count, 10)),
+            cls.MAX_ALERT_INTERVAL_SECONDS,
+        )
+        jitter_hash = hashlib.sha256(
+            f"{incident_fingerprint}:{alert_count}".encode("utf-8")
+        ).digest()
+        jitter = 0.9 + (int.from_bytes(jitter_hash[:8], "big") / (2**64 - 1)) * 0.2
+        return min(raw_interval * jitter, cls.MAX_ALERT_INTERVAL_SECONDS)
+
     def initialize(
         self,
         *,
@@ -44,9 +63,12 @@ class Database:
         ingest_api_key: str | None = None,
         admin_api_key: str | None = None,
         alert_repeat_interval_seconds: int = 0,
-        alert_backoff_multiplier: float = 1.0,
+        alert_backoff_multiplier: float = 2.0,
         slack_webhook_url: str | None = None,
         discord_webhook_url: str | None = None,
+        telegram_bot_token: str | None = None,
+        telegram_chat_id: str | None = None,
+        generic_webhook_url: str | None = None,
     ) -> None:
         with self.connect() as connection:
             connection.execute("PRAGMA journal_mode=WAL")
@@ -59,9 +81,12 @@ class Database:
                     ingest_key_hash TEXT NOT NULL UNIQUE,
                     admin_key_hash TEXT NOT NULL UNIQUE,
                     alert_repeat_interval_seconds INTEGER NOT NULL DEFAULT 0,
-                    alert_backoff_multiplier REAL NOT NULL DEFAULT 1.0,
+                    alert_backoff_multiplier REAL NOT NULL DEFAULT 2.0,
                     slack_webhook_url TEXT,
                     discord_webhook_url TEXT,
+                    telegram_bot_token TEXT,
+                    telegram_chat_id TEXT,
+                    generic_webhook_url TEXT,
                     created_at TEXT NOT NULL
                 )
                 """
@@ -71,20 +96,24 @@ class Database:
             }
             if "alert_backoff_multiplier" not in user_columns:
                 connection.execute(
-                    "ALTER TABLE app_users ADD COLUMN alert_backoff_multiplier REAL NOT NULL DEFAULT 1.0"
+                    "ALTER TABLE app_users ADD COLUMN alert_backoff_multiplier REAL NOT NULL DEFAULT 2.0"
                 )
             if "slack_webhook_url" not in user_columns:
                 connection.execute("ALTER TABLE app_users ADD COLUMN slack_webhook_url TEXT")
             if "discord_webhook_url" not in user_columns:
                 connection.execute("ALTER TABLE app_users ADD COLUMN discord_webhook_url TEXT")
+            for name in ("telegram_bot_token", "telegram_chat_id", "generic_webhook_url"):
+                if name not in user_columns:
+                    connection.execute(f"ALTER TABLE app_users ADD COLUMN {name} TEXT")
             # Keep bootstrap credentials as hashes; only newly provisioned keys are returned once.
             connection.execute(
                 """
                 INSERT INTO app_users (
                     id, display_name, email, ingest_key_hash, admin_key_hash,
                     alert_repeat_interval_seconds, alert_backoff_multiplier,
-                    slack_webhook_url, discord_webhook_url, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    slack_webhook_url, discord_webhook_url, telegram_bot_token,
+                    telegram_chat_id, generic_webhook_url, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     display_name = excluded.display_name,
                     email = excluded.email,
@@ -93,7 +122,10 @@ class Database:
                     alert_repeat_interval_seconds = excluded.alert_repeat_interval_seconds,
                     alert_backoff_multiplier = excluded.alert_backoff_multiplier,
                     slack_webhook_url = excluded.slack_webhook_url,
-                    discord_webhook_url = excluded.discord_webhook_url
+                    discord_webhook_url = excluded.discord_webhook_url,
+                    telegram_bot_token = excluded.telegram_bot_token,
+                    telegram_chat_id = excluded.telegram_chat_id,
+                    generic_webhook_url = excluded.generic_webhook_url
                 """,
                 (
                     default_user_id,
@@ -105,6 +137,9 @@ class Database:
                     alert_backoff_multiplier,
                     slack_webhook_url,
                     discord_webhook_url,
+                    telegram_bot_token,
+                    telegram_chat_id,
+                    generic_webhook_url,
                     timestamp(self.now_fn()),
                 ),
             )
@@ -134,7 +169,9 @@ class Database:
                     backoff_count INTEGER NOT NULL DEFAULT 0,
                     occurrences_since_last_alert INTEGER NOT NULL DEFAULT 0,
                     last_alert_occurrences INTEGER NOT NULL DEFAULT 0,
-                    is_regression INTEGER NOT NULL DEFAULT 0
+                    is_regression INTEGER NOT NULL DEFAULT 0,
+                    alert_count INTEGER NOT NULL DEFAULT 0,
+                    last_velocity_alert_at TEXT
                 )
                 """
             )
@@ -143,6 +180,7 @@ class Database:
             }
             initialize_alert_occurrences = "occurrences_since_last_alert" not in columns
             initialize_backoff_count = "backoff_count" not in columns
+            initialize_alert_count = "alert_count" not in columns
             if "user_id" not in columns:
                 connection.execute("ALTER TABLE incidents ADD COLUMN user_id TEXT")
             connection.execute(
@@ -172,6 +210,8 @@ class Database:
                 ("occurrences_since_last_alert", "INTEGER NOT NULL DEFAULT 0"),
                 ("last_alert_occurrences", "INTEGER NOT NULL DEFAULT 0"),
                 ("is_regression", "INTEGER NOT NULL DEFAULT 0"),
+                ("alert_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("last_velocity_alert_at", "TEXT"),
             ):
                 if name not in columns:
                     connection.execute(f"ALTER TABLE incidents ADD COLUMN {name} {declaration}")
@@ -208,6 +248,49 @@ class Database:
                     WHERE notifications_sent > 0
                     """
                 )
+            if initialize_alert_count:
+                connection.execute(
+                    """
+                    UPDATE incidents
+                    SET alert_count = MAX(0, notifications_sent - 1)
+                    """
+                )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS incident_occurrences (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    incident_id TEXT NOT NULL,
+                    occurred_at TEXT NOT NULL
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE INDEX IF NOT EXISTS incident_occurrences_window
+                ON incident_occurrences(incident_id, occurred_at)
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS alert_deliveries (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    incident_id TEXT NOT NULL,
+                    user_id TEXT NOT NULL,
+                    channel TEXT NOT NULL,
+                    attempt INTEGER NOT NULL,
+                    http_status INTEGER,
+                    delivered INTEGER NOT NULL,
+                    error TEXT,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE INDEX IF NOT EXISTS alert_deliveries_incident
+                ON alert_deliveries(user_id, incident_id, created_at DESC)
+                """
+            )
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS incidents_last_seen ON incidents(last_seen DESC)"
             )
@@ -224,6 +307,9 @@ class Database:
         alert_backoff_multiplier: float,
         slack_webhook_url: str | None,
         discord_webhook_url: str | None,
+        telegram_bot_token: str | None = None,
+        telegram_chat_id: str | None = None,
+        generic_webhook_url: str | None = None,
     ) -> dict[str, Any]:
         user_id = secrets.token_urlsafe(18)
         ingest_key = secrets.token_urlsafe(32)
@@ -234,8 +320,9 @@ class Database:
                 INSERT INTO app_users (
                     id, display_name, email, ingest_key_hash, admin_key_hash,
                     alert_repeat_interval_seconds, alert_backoff_multiplier,
-                    slack_webhook_url, discord_webhook_url, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    slack_webhook_url, discord_webhook_url, telegram_bot_token,
+                    telegram_chat_id, generic_webhook_url, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     user_id,
@@ -247,6 +334,9 @@ class Database:
                     alert_backoff_multiplier,
                     slack_webhook_url,
                     discord_webhook_url,
+                    telegram_bot_token,
+                    telegram_chat_id,
+                    generic_webhook_url,
                     timestamp(self.now_fn()),
                 ),
             )
@@ -267,7 +357,8 @@ class Database:
         with self.connect() as connection:
             row = connection.execute(
                 f"SELECT id, display_name, email, alert_repeat_interval_seconds, "
-                f"alert_backoff_multiplier, slack_webhook_url, discord_webhook_url "
+                f"alert_backoff_multiplier, slack_webhook_url, discord_webhook_url, "
+                f"telegram_bot_token, telegram_chat_id, generic_webhook_url "
                 f"FROM app_users WHERE {column} = ?",
                 (self._key_hash(key),),
             ).fetchone()
@@ -280,7 +371,9 @@ class Database:
                 SELECT id, display_name, email, alert_repeat_interval_seconds,
                        alert_backoff_multiplier, created_at,
                        CASE WHEN slack_webhook_url IS NULL THEN 0 ELSE 1 END AS slack_webhook_configured,
-                       CASE WHEN discord_webhook_url IS NULL THEN 0 ELSE 1 END AS discord_webhook_configured
+                       CASE WHEN discord_webhook_url IS NULL THEN 0 ELSE 1 END AS discord_webhook_configured,
+                       CASE WHEN telegram_bot_token IS NULL THEN 0 ELSE 1 END AS telegram_configured,
+                       CASE WHEN generic_webhook_url IS NULL THEN 0 ELSE 1 END AS generic_webhook_configured
                 FROM app_users ORDER BY created_at
                 """
             ).fetchall()
@@ -288,6 +381,8 @@ class Database:
             for user in users:
                 user["slack_webhook_configured"] = bool(user["slack_webhook_configured"])
                 user["discord_webhook_configured"] = bool(user["discord_webhook_configured"])
+                user["telegram_configured"] = bool(user["telegram_configured"])
+                user["generic_webhook_configured"] = bool(user["generic_webhook_configured"])
             return users
 
     def record(
@@ -306,6 +401,8 @@ class Database:
         alert_enabled: bool,
         alert_repeat_interval_seconds: int,
         alert_backoff_multiplier: float,
+        velocity_alert_threshold: int = 50,
+        velocity_alert_window_seconds: int = 60,
     ) -> tuple[dict[str, Any], bool, str | None, bool]:
         now = self.now_fn()
         token = secrets.token_urlsafe(32)
@@ -317,6 +414,23 @@ class Database:
                 "SELECT * FROM incidents WHERE fingerprint = ? AND user_id = ?",
                 (incident_fingerprint, user_id),
             ).fetchone()
+            occurrence_incident_id = row["id"] if row else incident_id
+            connection.execute(
+                "INSERT INTO incident_occurrences (incident_id, occurred_at) VALUES (?, ?)",
+                (occurrence_incident_id, timestamp(now)),
+            )
+            window_start = timestamp(now - timedelta(seconds=velocity_alert_window_seconds))
+            connection.execute(
+                "DELETE FROM incident_occurrences WHERE occurred_at < ?",
+                (window_start,),
+            )
+            recent_occurrences = connection.execute(
+                """
+                SELECT COUNT(*) AS count FROM incident_occurrences
+                WHERE incident_id = ? AND occurred_at >= ?
+                """,
+                (occurrence_incident_id, window_start),
+            ).fetchone()["count"]
             if row:
                 regression = (
                     row["status"] == "resolved"
@@ -333,7 +447,7 @@ class Database:
                         """
                         UPDATE incidents
                         SET status = 'regressed', release = ?, backoff_count = 0,
-                            occurrences_since_last_alert = 0, is_regression = 1,
+                            alert_count = 0, occurrences_since_last_alert = 0, is_regression = 1,
                             notification_status = 'pending'
                         WHERE id = ?
                         """,
@@ -352,26 +466,44 @@ class Database:
                 should_notify = False
                 status = "pending" if regression else row["notification_status"]
                 last_attempt = row["last_notification_attempt_at"]
+                velocity_alert = recent_occurrences > velocity_alert_threshold
+                if velocity_alert and row["last_velocity_alert_at"] is not None:
+                    velocity_interval = self._reminder_interval(
+                        row["fingerprint"], row["alert_count"], 60, alert_backoff_multiplier
+                    )
+                    velocity_due_at = timestamp(now - timedelta(seconds=velocity_interval))
+                    velocity_alert = (
+                        row["last_velocity_alert_at"] <= window_start
+                        and row["last_velocity_alert_at"] <= velocity_due_at
+                    )
                 claim_expired = (
                     status == "sending"
                     and last_attempt is not None
                     and last_attempt
                     <= timestamp(now - timedelta(seconds=self.NOTIFICATION_CLAIM_TIMEOUT_SECONDS))
                 )
-                if alert_enabled and row["status"] not in {"acknowledged", "ignored"}:
+                is_reminder = not regression and row["notifications_sent"] > 0
+                if (
+                    alert_enabled
+                    and row["status"] not in {"acknowledged", "ignored"}
+                    and (row["status"] != "resolved" or regression)
+                ):
                     if regression:
                         should_notify = True
                     elif claim_expired:
                         should_notify = True
                     elif status == "sending":
                         should_notify = False
+                    elif velocity_alert:
+                        should_notify = True
                     elif status in {"pending", "disabled"}:
                         should_notify = True
                     elif alert_repeat_interval_seconds and last_attempt:
-                        effective_interval = min(
-                            alert_repeat_interval_seconds
-                            * (alert_backoff_multiplier ** min(row["backoff_count"], 10)),
-                            31_536_000,
+                        effective_interval = self._reminder_interval(
+                            row["fingerprint"],
+                            row["alert_count"],
+                            alert_repeat_interval_seconds,
+                            alert_backoff_multiplier,
                         )
                         due_at = now - timedelta(seconds=effective_interval)
                         should_notify = last_attempt <= timestamp(due_at)
@@ -380,10 +512,11 @@ class Database:
                     connection.execute(
                         """
                         UPDATE incidents
-                        SET notification_status = 'sending', last_notification_attempt_at = ?
+                        SET notification_status = 'sending', last_notification_attempt_at = ?,
+                            last_velocity_alert_at = CASE WHEN ? THEN ? ELSE last_velocity_alert_at END
                         WHERE id = ?
                         """,
-                        (timestamp(now), row["id"]),
+                        (timestamp(now), int(velocity_alert), timestamp(now), row["id"]),
                     )
                 current = connection.execute(
                     "SELECT * FROM incidents WHERE id = ?", (row["id"],)
@@ -392,6 +525,10 @@ class Database:
                 incident["alert_occurrences"] = current["occurrences_since_last_alert"]
                 incident["alert_total_occurrences"] = current["occurrences"]
                 incident["regression_alert"] = bool(current["is_regression"])
+                incident["velocity_alert"] = velocity_alert
+                incident["recent_occurrences"] = recent_occurrences
+                incident["velocity_window_seconds"] = velocity_alert_window_seconds
+                incident["is_reminder"] = is_reminder
                 return incident, False, None, should_notify
             connection.execute(
                 """
@@ -399,8 +536,8 @@ class Database:
                     id, fingerprint, kind, message, stack, url, environment, release,
                     user_id, proposal, first_seen, last_seen, approval_token_hash,
                     approval_expires_at, notification_status, occurrences_since_last_alert,
-                    last_notification_attempt_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'sending', 1, ?)
+                    last_notification_attempt_at, alert_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'sending', 1, ?, 0)
                 """,
                 (
                     incident_id, incident_fingerprint, kind, message, stack, url,
@@ -415,6 +552,10 @@ class Database:
             incident["alert_occurrences"] = 1
             incident["alert_total_occurrences"] = 1
             incident["regression_alert"] = False
+            incident["velocity_alert"] = False
+            incident["recent_occurrences"] = 1
+            incident["velocity_window_seconds"] = velocity_alert_window_seconds
+            incident["is_reminder"] = False
             return incident, True, token, True
 
     def set_notification_status(
@@ -422,6 +563,7 @@ class Database:
         incident_id: str,
         status: str,
         alert_occurrences: int = 0,
+        is_reminder: bool = False,
     ) -> None:
         with self.connect() as connection:
             if status in {"sent", "partial"}:
@@ -431,6 +573,7 @@ class Database:
                     SET notification_status = ?, last_notification_attempt_at = ?,
                         notifications_sent = notifications_sent + 1,
                         backoff_count = backoff_count + 1,
+                        alert_count = alert_count + ?,
                         occurrences_since_last_alert = MAX(
                             0, occurrences_since_last_alert - ?
                         ),
@@ -439,8 +582,8 @@ class Database:
                     WHERE id = ?
                     """,
                     (
-                        status, timestamp(self.now_fn()), alert_occurrences,
-                        alert_occurrences, incident_id,
+                        status, timestamp(self.now_fn()), int(is_reminder),
+                        alert_occurrences, alert_occurrences, incident_id,
                     ),
                 )
             else:
@@ -456,6 +599,58 @@ class Database:
                     """,
                     (status, status, timestamp(self.now_fn()), incident_id),
                 )
+
+    def record_alert_delivery(
+        self,
+        *,
+        incident_id: str,
+        user_id: str,
+        channel: str,
+        attempt: int,
+        http_status: int | None,
+        delivered: bool,
+        error: str | None,
+    ) -> None:
+        with self.connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO alert_deliveries (
+                    incident_id, user_id, channel, attempt, http_status,
+                    delivered, error, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    incident_id, user_id, channel, attempt, http_status,
+                    int(delivered), error[:300] if error else None, timestamp(self.now_fn()),
+                ),
+            )
+
+    def list_alert_deliveries(
+        self,
+        incident_id: str,
+        user_id: str,
+        limit: int = 100,
+    ) -> list[dict[str, Any]] | None:
+        with self.connect() as connection:
+            incident = connection.execute(
+                "SELECT 1 FROM incidents WHERE id = ? AND user_id = ?",
+                (incident_id, user_id),
+            ).fetchone()
+            if incident is None:
+                return None
+            rows = connection.execute(
+                """
+                SELECT channel, attempt, http_status, delivered, error, created_at
+                FROM alert_deliveries
+                WHERE incident_id = ? AND user_id = ?
+                ORDER BY id DESC LIMIT ?
+                """,
+                (incident_id, user_id, limit),
+            ).fetchall()
+            deliveries = [dict(row) for row in rows]
+            for delivery in deliveries:
+                delivery["delivered"] = bool(delivery["delivered"])
+            return deliveries
 
     def update_status(self, incident_id: str, user_id: str, status: str) -> bool:
         with self.connect() as connection:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import socket
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -14,7 +15,13 @@ from sentinel.analysis import fingerprint, is_newer_release
 from sentinel.config import Settings
 from sentinel.database import Database, timestamp
 from sentinel.main import create_app
-from sentinel.notifications import _send_webhook, notify_new_incident
+from sentinel.models import UserCreate
+from sentinel.notifications import (
+    DeliveryAttempt,
+    _send_webhook,
+    _send_webhook_attempt,
+    notify_new_incident,
+)
 
 
 class FakeClock:
@@ -46,6 +53,11 @@ def make_settings(database_path, **overrides):
         alert_backoff_multiplier=1.0,
         slack_webhook_url=None,
         discord_webhook_url=None,
+        telegram_bot_token=None,
+        telegram_chat_id=None,
+        generic_webhook_url=None,
+        velocity_alert_threshold=50,
+        velocity_alert_window_seconds=60,
     )
     return replace(settings, **overrides)
 
@@ -135,6 +147,16 @@ def test_release_comparison_only_accepts_newer_version_numbers():
     assert not is_newer_release("v1.2", "v1.2.0")
     assert not is_newer_release("release-a", "release-b")
     assert not is_newer_release("v2.0", "v1.9")
+
+
+def test_reminder_interval_doubles_with_stable_jitter_and_24_hour_cap():
+    first = Database._reminder_interval("fingerprint", 0, 300, 2.0)
+    second = Database._reminder_interval("fingerprint", 1, 300, 2.0)
+    capped = Database._reminder_interval("fingerprint", 10, 300, 10.0)
+    assert 270 <= first <= 330
+    assert 540 <= second <= 660
+    assert first == Database._reminder_interval("fingerprint", 0, 300, 2.0)
+    assert capped <= 86_400
 
 
 def test_reports_with_volatile_identifiers_share_an_incident(client):
@@ -234,7 +256,7 @@ def test_repeat_notifications_obey_interval_and_require_new_reports(tmp_path, mo
     )
     sent = []
 
-    def fake_notify(config, incident, token):
+    def fake_notify(config, incident, token, **kwargs):
         sent.append((incident["id"], incident["occurrences"], token))
         return "sent"
 
@@ -247,10 +269,11 @@ def test_repeat_notifications_obey_interval_and_require_new_reports(tmp_path, mo
         assert report(test_client).json()["incident"]["notifications_sent"] == 1
         assert len(sent) == 1
 
-        clock.advance(seconds=61)
+        clock.advance(seconds=70)
         reminder = report(test_client)
         assert reminder.json()["incident"]["occurrences"] == 3
         assert reminder.json()["incident"]["notifications_sent"] == 2
+        assert reminder.json()["incident"]["alert_count"] == 1
         assert reminder.json()["incident"]["last_alert_occurrences"] == 2
         assert len(sent) == 2
         assert sent[1][0] == incident_id
@@ -269,7 +292,7 @@ def test_concurrent_expired_incident_reports_send_one_reminder(tmp_path, monkeyp
     sent = []
     sent_lock = Lock()
 
-    def fake_notify(config, incident, token):
+    def fake_notify(config, incident, token, **kwargs):
         with sent_lock:
             sent.append(incident["id"])
         return "sent"
@@ -278,7 +301,7 @@ def test_concurrent_expired_incident_reports_send_one_reminder(tmp_path, monkeyp
     database = Database(settings.database_path, now_fn=clock)
     with TestClient(create_app(settings, database)) as test_client:
         incident_id = report(test_client).json()["incident"]["id"]
-        clock.advance(seconds=61)
+        clock.advance(seconds=70)
         barrier = Barrier(10)
         sends_before_concurrent_reports = len(sent)
 
@@ -292,6 +315,194 @@ def test_concurrent_expired_incident_reports_send_one_reminder(tmp_path, monkeyp
         assert all(response.status_code == 202 for response in responses)
         assert all(response.json()["incident"]["id"] == incident_id for response in responses)
         assert len(sent) - sends_before_concurrent_reports == 1
+
+
+def test_velocity_alert_triggers_once_per_rolling_window(tmp_path, monkeypatch):
+    clock = FakeClock()
+    settings = make_settings(
+        tmp_path / "velocity.db",
+        alert_email="alerts@example.test",
+        smtp_host="smtp.example.test",
+        smtp_from="sentinel@example.test",
+        velocity_alert_threshold=3,
+        velocity_alert_window_seconds=60,
+    )
+    alerts = []
+
+    def fake_notify(config, incident, token, **kwargs):
+        alerts.append((incident["velocity_alert"], incident["recent_occurrences"]))
+        return "sent"
+
+    monkeypatch.setattr("sentinel.main.notify_new_incident", fake_notify)
+    with TestClient(create_app(settings, Database(settings.database_path, now_fn=clock))) as client:
+        for _ in range(4):
+            report(client)
+        assert alerts == [(False, 1), (True, 4)]
+        for _ in range(10):
+            report(client)
+        assert len(alerts) == 2
+
+        clock.advance(seconds=140)
+        for _ in range(4):
+            report(client)
+        assert alerts[-1] == (True, 4)
+        assert len(alerts) == 3
+
+
+def test_alert_deliveries_are_audited_with_http_status_and_retry(tmp_path, monkeypatch):
+    statuses = iter((503, 200))
+
+    class FakeResponse:
+        def __init__(self, status):
+            self.status = status
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            assert timeout == 10
+            return FakeResponse(next(statuses))
+
+    monkeypatch.setattr(
+        "sentinel.notifications.build_opener",
+        lambda redirect_handler: FakeOpener(),
+    )
+    settings = make_settings(
+        tmp_path / "delivery-audit.db",
+        slack_webhook_url="https://hooks.slack.com/services/T00000000/B00000000/secret",
+    )
+    with TestClient(create_app(settings, Database(settings.database_path))) as client:
+        incident_id = report(client).json()["incident"]["id"]
+        response = client.get(
+            f"/v1/errors/{incident_id}/deliveries",
+            headers={"X-Admin-Key": settings.admin_api_key},
+        )
+    assert response.status_code == 200
+    assert response.json()["deliveries"] == [
+        {
+            "channel": "slack",
+            "attempt": 2,
+            "http_status": 200,
+            "delivered": True,
+            "error": None,
+            "created_at": response.json()["deliveries"][0]["created_at"],
+        },
+        {
+            "channel": "slack",
+            "attempt": 1,
+            "http_status": 503,
+            "delivered": False,
+            "error": "HTTP 503",
+            "created_at": response.json()["deliveries"][1]["created_at"],
+        },
+    ]
+
+
+def test_telegram_and_generic_webhook_adapters(monkeypatch):
+    payloads = []
+
+    class FakeResponse:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            payloads.append(json.loads(request.data))
+            return FakeResponse()
+
+    monkeypatch.setattr(
+        "sentinel.notifications.build_opener",
+        lambda redirect_handler: FakeOpener(),
+    )
+    monkeypatch.setattr(
+        "sentinel.notifications.socket.getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ],
+    )
+    telegram = _send_webhook_attempt(
+        "telegram",
+        "https://api.telegram.org/bot123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef/sendMessage",
+        "Incident alert",
+        chat_id="-123456",
+    )
+    generic = _send_webhook_attempt(
+        "generic",
+        "https://hooks.example.test/incident",
+        "Incident alert",
+    )
+    assert telegram.delivered and telegram.http_status == 200
+    assert payloads[0]["chat_id"] == "-123456"
+    assert payloads[0]["text"] == "Incident alert"
+    assert generic.delivered
+    assert payloads[1] == {"text": "Incident alert"}
+
+
+def test_multi_channel_notifier_reports_partial_delivery(monkeypatch):
+    def fake_send(provider, url, text, attempt=1, chat_id=None):
+        return DeliveryAttempt(
+            provider,
+            attempt,
+            200 if provider == "slack" else 400,
+            provider == "slack",
+            None if provider == "slack" else "HTTP 400",
+        )
+
+    monkeypatch.setattr("sentinel.notifications._send_webhook_attempt", fake_send)
+    settings = make_settings(
+        "unused.db",
+        slack_webhook_url="https://hooks.slack.com/services/T/B/secret",
+        discord_webhook_url="https://discord.com/api/webhooks/123/secret",
+    )
+    assert notify_new_incident(
+        settings,
+        {
+            "id": "incident-1",
+            "kind": "browser.error",
+            "message": "TypeError",
+            "proposal": "Inspect the stack",
+            "occurrences": 1,
+        },
+        None,
+    ) == "partial"
+
+
+def test_user_provisioning_keeps_webhook_secrets_out_of_response(tmp_path):
+    settings = make_settings(tmp_path / "private-webhooks.db")
+    telegram_token = "123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef"
+    generic_url = "https://hooks.example.test/incident"
+    with TestClient(create_app(settings, Database(settings.database_path))) as client:
+        response = client.post(
+            "/v1/users",
+            headers={"X-Admin-Key": settings.admin_api_key},
+            json={
+                "display_name": "Chat alerts",
+                "telegram_bot_token": telegram_token,
+                "telegram_chat_id": "-123456",
+                "generic_webhook_url": generic_url,
+            },
+        )
+    assert response.status_code == 201
+    assert telegram_token not in response.text
+    assert generic_url not in response.text
+    assert response.json()["telegram_configured"] is True
+    assert response.json()["generic_webhook_configured"] is True
+    with pytest.raises(ValueError):
+        UserCreate.model_validate(
+            {
+                "display_name": "Private endpoint",
+                "generic_webhook_url": "https://127.0.0.1/webhook",
+            }
+        )
 
 
 def test_legacy_database_schema_is_migrated(tmp_path):
@@ -331,19 +542,20 @@ def test_legacy_database_schema_is_migrated(tmp_path):
         columns = {row["name"] for row in connection.execute("PRAGMA table_info(incidents)")}
         migrated = connection.execute(
             """
-            SELECT last_notification_attempt_at, notifications_sent, status,
+            SELECT last_notification_attempt_at, notifications_sent, status, alert_count,
                    backoff_count, occurrences_since_last_alert
             FROM incidents WHERE id = 'legacy'
             """
         ).fetchone()
     assert {
         "last_notification_attempt_at", "notifications_sent", "status",
-        "backoff_count", "occurrences_since_last_alert",
+        "backoff_count", "alert_count", "occurrences_since_last_alert",
     } <= columns
     assert migrated["last_notification_attempt_at"] == "2025-01-02T00:00:00+00:00"
     assert migrated["notifications_sent"] == 1
     assert migrated["status"] == "open"
     assert migrated["backoff_count"] == 1
+    assert migrated["alert_count"] == 0
     assert migrated["occurrences_since_last_alert"] == 1
     with database.connect() as connection:
         connection.execute("UPDATE incidents SET status = 'muted' WHERE id = 'legacy'")
@@ -375,11 +587,15 @@ def test_repeat_interval_rejects_spammy_values(tmp_path):
         settings.validate()
 
 
-def test_tenants_have_isolated_incidents_and_credentials(tmp_path):
+def test_tenants_have_isolated_incidents_and_credentials(tmp_path, monkeypatch):
     settings = make_settings(
         tmp_path / "tenants.db",
         smtp_host="smtp.example.test",
         smtp_from="sentinel@example.test",
+    )
+    monkeypatch.setattr(
+        "sentinel.main.notify_new_incident",
+        lambda config, incident, token, **kwargs: "sent",
     )
     with TestClient(create_app(settings, Database(settings.database_path))) as test_client:
         created = test_client.post(
@@ -455,7 +671,7 @@ def test_new_tenant_alerts_route_to_their_owner(tmp_path, monkeypatch):
     )
     notified_recipients = []
 
-    def fake_notify(user_settings, incident, token):
+    def fake_notify(user_settings, incident, token, **kwargs):
         notified_recipients.append(
             (
                 user_settings.alert_email,
@@ -511,7 +727,7 @@ def test_exponential_backoff_respects_escalating_interval(tmp_path, monkeypatch)
     sent = []
     monkeypatch.setattr(
         "sentinel.main.notify_new_incident",
-        lambda config, incident, token: sent.append(incident["alert_occurrences"]) or "sent",
+        lambda config, incident, token, **kwargs: sent.append(incident["alert_occurrences"]) or "sent",
     )
     database = Database(settings.database_path, now_fn=clock)
     with TestClient(create_app(settings, database)) as test_client:
@@ -539,7 +755,7 @@ def test_stale_notification_claim_is_retried(tmp_path, monkeypatch):
     attempts = []
     monkeypatch.setattr(
         "sentinel.main.notify_new_incident",
-        lambda config, incident, token: attempts.append(incident["id"]) or "sent",
+        lambda config, incident, token, **kwargs: attempts.append(incident["id"]) or "sent",
     )
     database = Database(settings.database_path, now_fn=clock)
     with TestClient(create_app(settings, database)) as test_client:
@@ -570,7 +786,7 @@ def test_resolved_incident_reopens_as_regression_and_resets_backoff(tmp_path, mo
     )
     alerts = []
 
-    def fake_notify(config, incident, token):
+    def fake_notify(config, incident, token, **kwargs):
         alerts.append(incident["regression_alert"])
         return "sent"
 
@@ -618,6 +834,38 @@ def test_resolved_incident_reopens_as_regression_and_resets_backoff(tmp_path, mo
         ).status_code == 401
 
 
+def test_resolved_incident_suppresses_reminders_and_velocity_alerts(tmp_path, monkeypatch):
+    clock = FakeClock()
+    settings = make_settings(
+        tmp_path / "resolved-reminders.db",
+        alert_email="alerts@example.test",
+        smtp_host="smtp.example.test",
+        smtp_from="sentinel@example.test",
+        alert_repeat_interval_seconds=60,
+        velocity_alert_threshold=2,
+    )
+    alerts = []
+    monkeypatch.setattr(
+        "sentinel.main.notify_new_incident",
+        lambda config, incident, token, **kwargs: alerts.append(incident["id"]) or "sent",
+    )
+    database = Database(settings.database_path, now_fn=clock)
+    with TestClient(create_app(settings, database)) as test_client:
+        incident_id = report(test_client, release="web-1.0.0").json()["incident"]["id"]
+        test_client.post(
+            f"/v1/errors/{incident_id}/status",
+            headers={"X-Admin-Key": settings.admin_api_key},
+            json={"status": "resolved"},
+        )
+        report(test_client, release="web-1.0.0")
+        report(test_client, release="web-1.0.0")
+        clock.advance(days=2)
+        resolved = report(test_client, release="web-1.0.0").json()["incident"]
+
+    assert alerts == [incident_id]
+    assert resolved["status"] == "resolved"
+
+
 def test_release_tracking_ignores_out_of_order_older_release(tmp_path):
     settings = make_settings(tmp_path / "release-order.db")
     with TestClient(create_app(settings, Database(settings.database_path))) as test_client:
@@ -641,11 +889,11 @@ def test_release_tracking_ignores_out_of_order_older_release(tmp_path):
 def test_webhook_delivers_digest_content(tmp_path, monkeypatch):
     calls = []
 
-    def fake_send(provider, url, text):
+    def fake_send(provider, url, text, attempt=1, chat_id=None):
         calls.append((provider, url, text))
-        return True
+        return DeliveryAttempt(provider, attempt, 200, True)
 
-    monkeypatch.setattr("sentinel.notifications._send_webhook", fake_send)
+    monkeypatch.setattr("sentinel.notifications._send_webhook_attempt", fake_send)
     settings = make_settings(
         tmp_path / "webhook.db",
         slack_webhook_url="https://hooks.slack.com/services/T00000000/B00000000/secret",

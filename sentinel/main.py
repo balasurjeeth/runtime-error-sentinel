@@ -73,7 +73,7 @@ def public_incident(incident: dict[str, Any]) -> dict[str, Any]:
             "proposal", "first_seen", "last_seen", "occurrences",
             "approval_status", "notification_status", "notifications_sent",
             "status", "occurrences_since_last_alert", "last_alert_occurrences",
-            "backoff_count", "is_regression",
+            "backoff_count", "alert_count", "is_regression",
         )
     }
 
@@ -95,6 +95,9 @@ def create_app(settings: Settings | None = None, database: Database | None = Non
             alert_backoff_multiplier=config.alert_backoff_multiplier,
             slack_webhook_url=config.slack_webhook_url,
             discord_webhook_url=config.discord_webhook_url,
+            telegram_bot_token=config.telegram_bot_token,
+            telegram_chat_id=config.telegram_chat_id,
+            generic_webhook_url=config.generic_webhook_url,
         )
         yield
 
@@ -173,10 +176,16 @@ def create_app(settings: Settings | None = None, database: Database | None = Non
             proposal=suggest_fix(report.kind, report.message, report.stack),
             user_id=user["id"],
             alert_enabled=bool(
-                user["email"] or user["slack_webhook_url"] or user["discord_webhook_url"]
+                user["email"]
+                or user["slack_webhook_url"]
+                or user["discord_webhook_url"]
+                or user["telegram_bot_token"]
+                or user["generic_webhook_url"]
             ),
             alert_repeat_interval_seconds=user["alert_repeat_interval_seconds"],
             alert_backoff_multiplier=user["alert_backoff_multiplier"],
+            velocity_alert_threshold=config.velocity_alert_threshold,
+            velocity_alert_window_seconds=config.velocity_alert_window_seconds,
         )
         if should_notify:
             user_settings = replace(
@@ -186,12 +195,31 @@ def create_app(settings: Settings | None = None, database: Database | None = Non
                 alert_backoff_multiplier=user["alert_backoff_multiplier"],
                 slack_webhook_url=user["slack_webhook_url"],
                 discord_webhook_url=user["discord_webhook_url"],
+                telegram_bot_token=user["telegram_bot_token"],
+                telegram_chat_id=user["telegram_chat_id"],
+                generic_webhook_url=user["generic_webhook_url"],
+                velocity_alert_threshold=config.velocity_alert_threshold,
+                velocity_alert_window_seconds=config.velocity_alert_window_seconds,
             )
-            notification_status = notify_new_incident(user_settings, incident, token)
+            notification_status = notify_new_incident(
+                user_settings,
+                incident,
+                token,
+                on_delivery=lambda attempt: db.record_alert_delivery(
+                    incident_id=incident["id"],
+                    user_id=user["id"],
+                    channel=attempt.channel,
+                    attempt=attempt.attempt,
+                    http_status=attempt.http_status,
+                    delivered=attempt.delivered,
+                    error=attempt.error,
+                ),
+            )
             db.set_notification_status(
                 incident["id"],
                 notification_status,
                 alert_occurrences=incident["alert_occurrences"],
+                is_reminder=incident["is_reminder"],
             )
             incident = db.get(incident["id"])
             if incident is None:
@@ -217,6 +245,17 @@ def create_app(settings: Settings | None = None, database: Database | None = Non
         if incident is None:
             raise HTTPException(status_code=404, detail="Incident not found")
         return {"incident": public_incident(incident)}
+
+    @app.get("/v1/errors/{incident_id}/deliveries")
+    def get_alert_deliveries(
+        incident_id: str,
+        user: dict[str, Any] = Depends(admin_auth),
+        limit: Annotated[int, Query(ge=1, le=100)] = 100,
+    ) -> dict[str, Any]:
+        deliveries = db.list_alert_deliveries(incident_id, user["id"], limit)
+        if deliveries is None:
+            raise HTTPException(status_code=404, detail="Incident not found")
+        return {"incident_id": incident_id, "deliveries": deliveries}
 
     @app.post("/v1/errors/{incident_id}/approval")
     def admin_decide(
@@ -258,12 +297,17 @@ def create_app(settings: Settings | None = None, database: Database | None = Non
                 alert_backoff_multiplier=user.alert_backoff_multiplier,
                 slack_webhook_url=user.slack_webhook_url,
                 discord_webhook_url=user.discord_webhook_url,
+                telegram_bot_token=user.telegram_bot_token,
+                telegram_chat_id=user.telegram_chat_id,
+                generic_webhook_url=user.generic_webhook_url,
             )
         except sqlite3.IntegrityError:
             raise HTTPException(status_code=409, detail="Could not create user") from None
         response.headers["Cache-Control"] = "no-store"
         created["slack_webhook_configured"] = bool(user.slack_webhook_url)
         created["discord_webhook_configured"] = bool(user.discord_webhook_url)
+        created["telegram_configured"] = bool(user.telegram_bot_token)
+        created["generic_webhook_configured"] = bool(user.generic_webhook_url)
         return created
 
     @app.get("/approve/{incident_id}", response_class=HTMLResponse)
