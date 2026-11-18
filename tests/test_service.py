@@ -10,7 +10,7 @@ from threading import Barrier, Lock
 import pytest
 from fastapi.testclient import TestClient
 
-from sentinel.analysis import fingerprint
+from sentinel.analysis import fingerprint, is_newer_release
 from sentinel.config import Settings
 from sentinel.database import Database, timestamp
 from sentinel.main import create_app
@@ -57,7 +57,11 @@ def client(tmp_path):
         yield test_client
 
 
-def report(client, message="TypeError: Cannot read properties of undefined"):
+def report(
+    client,
+    message="TypeError: Cannot read properties of undefined",
+    release=None,
+):
     return client.post(
         "/v1/errors",
         headers={"X-Ingest-Key": "ingest-test-key-for-unit-tests-only-32"},
@@ -66,6 +70,7 @@ def report(client, message="TypeError: Cannot read properties of undefined"):
             "message": message,
             "stack": "at render (https://app.test/app.js:1:2)",
             "url": "https://app.test/items?session=private#details",
+            "release": release,
         },
     )
 
@@ -103,6 +108,33 @@ def test_fingerprint_ignores_volatile_urls_uuids_and_timestamps():
     assert fingerprint("server.exception", "event at 1794772140", None) == fingerprint(
         "server.exception", "event at 1794864062", None
     )
+
+
+def test_fingerprint_normalizes_dynamic_digits_addresses_and_uses_three_frames():
+    first = fingerprint(
+        "server.exception",
+        "Failed to fetch user 4912 at 0x7ffeefbff5c0",
+        "frame one 11\nframe two 22\nframe three 33\nframe four 44",
+    )
+    second = fingerprint(
+        "server.exception",
+        "Failed to fetch user 8831 at 0x7ffeed001234",
+        "frame one 99\nframe two 88\nframe three 77\nframe four 66",
+    )
+    assert first == second
+    assert fingerprint(
+        "server.exception",
+        "Failed to fetch user 8831",
+        "frame one 99\nframe two 88\nDIFFERENT frame three 77",
+    ) != first
+
+
+def test_release_comparison_only_accepts_newer_version_numbers():
+    assert is_newer_release("web-1.2.0", "web-1.2.1")
+    assert is_newer_release("v1.9", "v2.0")
+    assert not is_newer_release("v1.2", "v1.2.0")
+    assert not is_newer_release("release-a", "release-b")
+    assert not is_newer_release("v2.0", "v1.9")
 
 
 def test_reports_with_volatile_identifiers_share_an_incident(client):
@@ -313,6 +345,10 @@ def test_legacy_database_schema_is_migrated(tmp_path):
     assert migrated["status"] == "open"
     assert migrated["backoff_count"] == 1
     assert migrated["occurrences_since_last_alert"] == 1
+    with database.connect() as connection:
+        connection.execute("UPDATE incidents SET status = 'muted' WHERE id = 'legacy'")
+    database.initialize()
+    assert database.get("legacy")["status"] == "ignored"
     existing, is_new, _, _ = database.record(
         incident_id="new",
         incident_fingerprint=fingerprint("browser.error", "old error", None),
@@ -523,6 +559,7 @@ def test_stale_notification_claim_is_retried(tmp_path, monkeypatch):
 
 
 def test_resolved_incident_reopens_as_regression_and_resets_backoff(tmp_path, monkeypatch):
+    clock = FakeClock()
     settings = make_settings(
         tmp_path / "regression.db",
         alert_email="alerts@example.test",
@@ -538,15 +575,16 @@ def test_resolved_incident_reopens_as_regression_and_resets_backoff(tmp_path, mo
         return "sent"
 
     monkeypatch.setattr("sentinel.main.notify_new_incident", fake_notify)
-    with TestClient(create_app(settings, Database(settings.database_path))) as test_client:
-        incident_id = report(test_client).json()["incident"]["id"]
+    database = Database(settings.database_path, now_fn=clock)
+    with TestClient(create_app(settings, database)) as test_client:
+        incident_id = report(test_client, release="web-1.0.0").json()["incident"]["id"]
         assert test_client.post(
             f"/v1/errors/{incident_id}/status",
             headers={"X-Admin-Key": settings.admin_api_key},
             json={"status": "resolved"},
         ).json()["status"] == "resolved"
-        regression = report(test_client).json()["incident"]
-        assert regression["status"] == "open"
+        regression = report(test_client, release="web-1.0.1").json()["incident"]
+        assert regression["status"] == "regressed"
         assert regression["notifications_sent"] == 2
         assert regression["backoff_count"] == 1
         assert alerts == [False, True]
@@ -554,22 +592,50 @@ def test_resolved_incident_reopens_as_regression_and_resets_backoff(tmp_path, mo
         assert test_client.post(
             f"/v1/errors/{incident_id}/status",
             headers={"X-Admin-Key": settings.admin_api_key},
-            json={"status": "muted"},
+            json={"status": "acknowledged"},
         ).status_code == 200
-        report(test_client)
+        report(test_client, release="web-1.0.1")
         assert len(alerts) == 2
         assert test_client.post(
             f"/v1/errors/{incident_id}/status",
             headers={"X-Admin-Key": "admin-test-key-for-unit-tests-only-32"},
             json={"status": "open"},
         ).status_code == 200
-        report(test_client)
+        report(test_client, release="web-1.0.1")
         assert alerts == [False, True, False]
+
+        assert test_client.post(
+            f"/v1/errors/{incident_id}/status",
+            headers={"X-Admin-Key": settings.admin_api_key},
+            json={"status": "ignored"},
+        ).status_code == 200
+        report(test_client, release="web-1.0.1")
+        assert len(alerts) == 3
         assert test_client.post(
             f"/v1/errors/{incident_id}/status",
             headers={"X-Admin-Key": "wrong-admin-key"},
             json={"status": "resolved"},
         ).status_code == 401
+
+
+def test_release_tracking_ignores_out_of_order_older_release(tmp_path):
+    settings = make_settings(tmp_path / "release-order.db")
+    with TestClient(create_app(settings, Database(settings.database_path))) as test_client:
+        incident_id = report(test_client, release="web-1.0.2").json()["incident"]["id"]
+        report(test_client, release="web-1.0.1")
+        incident = test_client.get(
+            f"/v1/errors/{incident_id}",
+            headers={"X-Admin-Key": settings.admin_api_key},
+        ).json()
+        assert incident["incident"]["release"] == "web-1.0.2"
+
+        assert test_client.post(
+            f"/v1/errors/{incident_id}/status",
+            headers={"X-Admin-Key": settings.admin_api_key},
+            json={"status": "resolved"},
+        ).status_code == 200
+        same_release = report(test_client, release="web-1.0.2").json()["incident"]
+        assert same_release["status"] == "resolved"
 
 
 def test_webhook_delivers_digest_content(tmp_path, monkeypatch):

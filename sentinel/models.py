@@ -23,7 +23,7 @@ class ApprovalDecision(BaseModel):
 class IncidentStatusUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    status: str = Field(pattern="^(open|resolved|muted)$")
+    status: str = Field(pattern="^(open|acknowledged|resolved|ignored)$")
 
 
 class ApprovalToken(BaseModel):

@@ -79,8 +79,11 @@ Content-Type: application/json
 
 `kind` and `message` are required; `stack`, `url`, `environment`, and `release`
 are optional. Payload fields are length-limited. Reports with the same normalized
-kind, message, and leading stack frames share an incident and increment its
-occurrence count. By default, SMTP sends one email for each new incident;
+error kind, message, and top three stack frames share an incident and increment
+its occurrence count. Fingerprints strip numeric IDs, UUIDs, timestamps, hex
+addresses, URL query/fragment values, and common asset hashes before hashing;
+stored diagnostic messages and stack traces remain unchanged. By default, SMTP
+sends one email for each new incident;
 repeat reports do not send more email. Set
 `ALERT_REPEAT_INTERVAL_SECONDS` to a value of at least 60 to enable reminder
 emails while the error continues to be reported. For example, `3600` permits
@@ -136,11 +139,14 @@ An upgrade migrates existing incidents and notification history to the default
 owner, preserving the original single-owner data.
 
 Owners can manage an incident using `POST /v1/errors/INCIDENT_ID/status` with
-their admin key and `{"status":"resolved"}`, `{"status":"muted"}`, or
-`{"status":"open"}`. Resolved incidents automatically reopen on the next
-matching report, reset their backoff, and immediately send a `[REGRESSION]`
-alert. Muted incidents continue counting reports but suppress notifications
-until the owner opens them again.
+their admin key and `{"status":"open"}`, `{"status":"acknowledged"}`,
+`{"status":"resolved"}`, or `{"status":"ignored"}`. Acknowledged and ignored
+incidents continue counting reports but suppress alerts until reopened; ignored
+is the replacement for the older muted state. A resolved incident transitions
+to the system-managed `regressed` state, resets its backoff, and immediately
+sends a `[REGRESSION]` alert only when it reappears in a newer numeric dotted
+release (for example, `web-1.2.0` to `web-1.2.1`). Unknown or non-version
+release labels do not count as newer. Set status to `open` to resume alerts.
 
 ## Inspect and approve
 
@@ -224,7 +230,7 @@ successfully started the service.
 - `POST /v1/errors` — report an error (`X-Ingest-Key`)
 - `GET /v1/errors` and `GET /v1/errors/{id}` — inspect incidents (`X-Admin-Key`)
 - `POST /v1/errors/{id}/approval` — explicitly approve or reject (`X-Admin-Key`)
-- `POST /v1/errors/{id}/status` — resolve, mute, or reopen (`X-Admin-Key`)
+- `POST /v1/errors/{id}/status` — open, acknowledge, resolve, or ignore (`X-Admin-Key`)
 - `GET /v1/users` — list tenant owners (`X-Admin-Key`, platform key only)
 - `POST /v1/users` — provision a tenant owner (`X-Admin-Key`, platform key only)
 - `GET /approve/{id}#token=...` — confirmation page linked from email
