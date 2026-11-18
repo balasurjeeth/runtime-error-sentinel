@@ -40,11 +40,11 @@ test("deduplicates volatile browser errors and bounds keepalive payloads", async
   }
 
   fire(
-    "Failure 550e8400-e29b-41d4-a716-446655440000 at 2026-11-15T19:49:00Z https://cdn.example.test/app.a1b2c3d4.js?v=one",
+    "Failure for user 4912 at 0x7ffeefbff5c0, 550e8400-e29b-41d4-a716-446655440000 at 2026-11-15T19:49:00Z https://cdn.example.test/app.a1b2c3d4.js?v=one",
     "at render (https://cdn.example.test/app.a1b2c3d4.js?v=one:12:34)"
   );
   fire(
-    "Failure 6ba7b810-9dad-41d1-80b4-00c04fd430c8 at 2026-11-16T08:01:02Z https://cdn.example.test/app.fedcba98.js?v=two",
+    "Failure for user 8831 at 0x7ffeed001234, 6ba7b810-9dad-41d1-80b4-00c04fd430c8 at 2026-11-16T08:01:02Z https://cdn.example.test/app.fedcba98.js?v=two",
     "at render (https://cdn.example.test/app.fedcba98.js?v=two:12:34)"
   );
 

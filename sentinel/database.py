@@ -8,6 +8,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from sentinel.analysis import is_newer_release
+
 
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
@@ -174,6 +176,7 @@ class Database:
                 if name not in columns:
                     connection.execute(f"ALTER TABLE incidents ADD COLUMN {name} {declaration}")
                     columns.add(name)
+            connection.execute("UPDATE incidents SET status = 'ignored' WHERE status = 'muted'")
             if initialize_alert_occurrences:
                 # Initialize only on schema upgrade; zero is meaningful after a successful digest.
                 connection.execute(
@@ -315,27 +318,36 @@ class Database:
                 (incident_fingerprint, user_id),
             ).fetchone()
             if row:
-                regression = row["status"] == "resolved"
+                regression = (
+                    row["status"] == "resolved"
+                    and is_newer_release(row["release"], release)
+                )
+                latest_release = row["release"]
+                if regression or (
+                    row["status"] != "resolved"
+                    and (not latest_release or is_newer_release(latest_release, release))
+                ):
+                    latest_release = release
                 if regression:
-                    # 2026-11-13: A resolved error starts a fresh alert backoff window.
                     connection.execute(
                         """
                         UPDATE incidents
-                        SET status = 'open', backoff_count = 0,
+                        SET status = 'regressed', release = ?, backoff_count = 0,
                             occurrences_since_last_alert = 0, is_regression = 1,
                             notification_status = 'pending'
                         WHERE id = ?
                         """,
-                        (row["id"],),
+                        (release, row["id"]),
                     )
                 connection.execute(
                     """
                     UPDATE incidents
                     SET last_seen = ?, occurrences = occurrences + 1,
-                        occurrences_since_last_alert = occurrences_since_last_alert + 1
+                        occurrences_since_last_alert = occurrences_since_last_alert + 1,
+                        release = ?
                     WHERE id = ?
                     """,
-                    (timestamp(now), row["id"]),
+                    (timestamp(now), latest_release, row["id"]),
                 )
                 should_notify = False
                 status = "pending" if regression else row["notification_status"]
@@ -346,7 +358,7 @@ class Database:
                     and last_attempt
                     <= timestamp(now - timedelta(seconds=self.NOTIFICATION_CLAIM_TIMEOUT_SECONDS))
                 )
-                if alert_enabled and row["status"] != "muted":
+                if alert_enabled and row["status"] not in {"acknowledged", "ignored"}:
                     if regression:
                         should_notify = True
                     elif claim_expired:
@@ -452,7 +464,9 @@ class Database:
                 UPDATE incidents
                 SET status = ?,
                     notification_status = CASE
-                        WHEN ? = 'open' AND status = 'muted' THEN 'pending'
+                        WHEN ? = 'open' AND status IN (
+                            'acknowledged', 'ignored', 'muted', 'resolved', 'regressed'
+                        ) THEN 'pending'
                         ELSE notification_status
                     END
                 WHERE id = ? AND user_id = ?

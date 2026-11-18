@@ -35,13 +35,9 @@
       })
       .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, "<uuid>")
       .replace(/\b\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:?\d{2})?\b/g, "<timestamp>")
-      .replace(/\b\d{10}(?:\d{3})?\b/g, function (digits) {
-        var number = Number(digits);
-        return (number >= 946684800 && number <= 4102444799) ||
-          (number >= 946684800000 && number <= 4102444799999)
-          ? "<timestamp>"
-          : digits;
-      })
+      .replace(/\b0x[0-9a-f]+\b/gi, "<address>")
+      .replace(/\b[0-9a-f]{12,}\b/gi, "<address>")
+      .replace(/\d+/g, "<number>")
       .replace(/\s+/g, " ")
       .trim()
       .toLowerCase();
@@ -51,7 +47,7 @@
     return [
       normalize(kind),
       normalize(message),
-      String(stack || "").split(/\r?\n/).slice(0, 5).map(normalize).join("\n")
+      String(stack || "").split(/\r?\n/).slice(0, 3).map(normalize).join("\n")
     ].join("\n");
   }
 
