@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import ipaddress
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -24,6 +26,11 @@ class Settings:
     alert_backoff_multiplier: float
     slack_webhook_url: str | None
     discord_webhook_url: str | None
+    telegram_bot_token: str | None
+    telegram_chat_id: str | None
+    generic_webhook_url: str | None
+    velocity_alert_threshold: int
+    velocity_alert_window_seconds: int
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -50,9 +57,14 @@ class Settings:
             smtp_from=optional("SMTP_FROM"),
             smtp_use_ssl=os.getenv("SMTP_USE_SSL", "").lower() in {"1", "true", "yes"},
             alert_repeat_interval_seconds=int(os.getenv("ALERT_REPEAT_INTERVAL_SECONDS", "0")),
-            alert_backoff_multiplier=float(os.getenv("ALERT_BACKOFF_MULTIPLIER", "1.0")),
+            alert_backoff_multiplier=float(os.getenv("ALERT_BACKOFF_MULTIPLIER", "2.0")),
             slack_webhook_url=optional("SLACK_WEBHOOK_URL"),
             discord_webhook_url=optional("DISCORD_WEBHOOK_URL"),
+            telegram_bot_token=optional("TELEGRAM_BOT_TOKEN"),
+            telegram_chat_id=optional("TELEGRAM_CHAT_ID"),
+            generic_webhook_url=optional("GENERIC_WEBHOOK_URL"),
+            velocity_alert_threshold=int(os.getenv("VELOCITY_ALERT_THRESHOLD", "50")),
+            velocity_alert_window_seconds=int(os.getenv("VELOCITY_ALERT_WINDOW_SECONDS", "60")),
         )
 
     def validate(self) -> None:
@@ -70,6 +82,14 @@ class Settings:
             )
         if not 1.0 <= self.alert_backoff_multiplier <= 10.0:
             raise RuntimeError("ALERT_BACKOFF_MULTIPLIER must be between 1.0 and 10.0")
+        if self.velocity_alert_threshold < 1:
+            raise RuntimeError("VELOCITY_ALERT_THRESHOLD must be at least 1")
+        if not 1 <= self.velocity_alert_window_seconds <= 3600:
+            raise RuntimeError("VELOCITY_ALERT_WINDOW_SECONDS must be between 1 and 3600")
+        if bool(self.telegram_bot_token) != bool(self.telegram_chat_id):
+            raise RuntimeError("TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID must be configured together")
+        if self.telegram_bot_token and not _TELEGRAM_TOKEN.fullmatch(self.telegram_bot_token):
+            raise RuntimeError("TELEGRAM_BOT_TOKEN has an invalid format")
         if self.alert_email and not (self.smtp_host and self.smtp_from):
             raise RuntimeError("ALERT_EMAIL requires SMTP_HOST and SMTP_FROM")
         if bool(self.smtp_username) != bool(self.smtp_password):
@@ -97,6 +117,8 @@ class Settings:
         ):
             if url:
                 _validate_webhook_url(provider, url)
+        if self.generic_webhook_url:
+            _validate_generic_webhook_url(self.generic_webhook_url)
 
     def prepare_database_directory(self) -> None:
         Path(self.database_path).expanduser().resolve().parent.mkdir(parents=True, exist_ok=True)
@@ -123,3 +145,28 @@ def _validate_webhook_url(provider: str, url: str) -> None:
         )
     if not valid:
         raise RuntimeError(f"Invalid {provider} webhook URL")
+
+
+_TELEGRAM_TOKEN = re.compile(r"\d{6,12}:[A-Za-z0-9_-]{20,}")
+
+
+def _validate_generic_webhook_url(url: str) -> None:
+    parsed = urlsplit(url)
+    try:
+        address = ipaddress.ip_address(parsed.hostname or "")
+    except ValueError:
+        address = None
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+        or parsed.port not in {None, 443}
+        or len(url) > 2048
+        or parsed.hostname.lower() in {"localhost", "metadata.google.internal"}
+        or parsed.hostname.lower().endswith((".localhost", ".local", ".internal"))
+        or (address is not None and not address.is_global)
+    ):
+        raise RuntimeError("GENERIC_WEBHOOK_URL must be a public HTTPS URL without credentials or query")

@@ -1,6 +1,10 @@
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from sentinel.config import _validate_webhook_url
+from sentinel.config import (
+    _TELEGRAM_TOKEN,
+    _validate_generic_webhook_url,
+    _validate_webhook_url,
+)
 
 
 class ErrorReport(BaseModel):
@@ -43,9 +47,12 @@ class UserCreate(BaseModel):
         pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$",
     )
     alert_repeat_interval_seconds: int = Field(default=0, ge=0, le=31_536_000)
-    alert_backoff_multiplier: float = Field(default=1.0, ge=1.0, le=10.0)
+    alert_backoff_multiplier: float = Field(default=2.0, ge=1.0, le=10.0)
     slack_webhook_url: str | None = Field(default=None, max_length=2048)
     discord_webhook_url: str | None = Field(default=None, max_length=2048)
+    telegram_bot_token: str | None = Field(default=None, max_length=128)
+    telegram_chat_id: str | None = Field(default=None, max_length=128)
+    generic_webhook_url: str | None = Field(default=None, max_length=2048)
 
     @field_validator("display_name")
     @classmethod
@@ -59,8 +66,18 @@ class UserCreate(BaseModel):
         interval = self.alert_repeat_interval_seconds
         if interval != 0 and interval < 60:
             raise ValueError("Reminder interval must be 0 or at least 60 seconds")
-        if not any((self.email, self.slack_webhook_url, self.discord_webhook_url)):
+        if not any((
+            self.email,
+            self.slack_webhook_url,
+            self.discord_webhook_url,
+            self.telegram_bot_token,
+            self.generic_webhook_url,
+        )):
             raise ValueError("At least one notification destination is required")
+        if bool(self.telegram_bot_token) != bool(self.telegram_chat_id):
+            raise ValueError("Telegram bot token and chat ID must be configured together")
+        if self.telegram_bot_token and not _TELEGRAM_TOKEN.fullmatch(self.telegram_bot_token):
+            raise ValueError("Invalid Telegram bot token")
         for provider, url in (
             ("Slack", self.slack_webhook_url),
             ("Discord", self.discord_webhook_url),
@@ -70,4 +87,9 @@ class UserCreate(BaseModel):
                     _validate_webhook_url(provider, url)
                 except RuntimeError as error:
                     raise ValueError(str(error)) from error
+        if self.generic_webhook_url:
+            try:
+                _validate_generic_webhook_url(self.generic_webhook_url)
+            except RuntimeError as error:
+                raise ValueError(str(error)) from error
         return self
