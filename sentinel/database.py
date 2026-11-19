@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import secrets
 import sqlite3
 from datetime import datetime, timedelta, timezone
@@ -28,8 +29,12 @@ class Database:
         self.now_fn = now_fn
 
     def connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.path, timeout=10)
+        connection = sqlite3.connect(self.path, timeout=5)
         connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA busy_timeout=5000")
+        connection.execute("PRAGMA foreign_keys=ON")
+        connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute("PRAGMA synchronous=NORMAL")
         return connection
 
     @staticmethod
@@ -171,7 +176,8 @@ class Database:
                     last_alert_occurrences INTEGER NOT NULL DEFAULT 0,
                     is_regression INTEGER NOT NULL DEFAULT 0,
                     alert_count INTEGER NOT NULL DEFAULT 0,
-                    last_velocity_alert_at TEXT
+                    last_velocity_alert_at TEXT,
+                    breadcrumbs TEXT NOT NULL DEFAULT '[]'
                 )
                 """
             )
@@ -212,6 +218,7 @@ class Database:
                 ("is_regression", "INTEGER NOT NULL DEFAULT 0"),
                 ("alert_count", "INTEGER NOT NULL DEFAULT 0"),
                 ("last_velocity_alert_at", "TEXT"),
+                ("breadcrumbs", "TEXT NOT NULL DEFAULT '[]'"),
             ):
                 if name not in columns:
                     connection.execute(f"ALTER TABLE incidents ADD COLUMN {name} {declaration}")
@@ -297,6 +304,51 @@ class Database:
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS incidents_user_last_seen ON incidents(user_id, last_seen DESC)"
             )
+
+    def prune(self, retention_days: int) -> dict[str, int]:
+        if not 1 <= retention_days <= 3650:
+            raise ValueError("retention_days must be between 1 and 3650")
+        cutoff = timestamp(self.now_fn() - timedelta(days=retention_days))
+        connection = self.connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            expired_incident_filter = (
+                "SELECT id FROM incidents WHERE status = 'resolved' AND last_seen < ?"
+            )
+            deleted_occurrences = connection.execute(
+                f"""
+                DELETE FROM incident_occurrences
+                WHERE occurred_at < ? OR incident_id IN ({expired_incident_filter})
+                """,
+                (cutoff, cutoff),
+            ).rowcount
+            deleted_deliveries = connection.execute(
+                f"""
+                DELETE FROM alert_deliveries
+                WHERE created_at < ? OR incident_id IN ({expired_incident_filter})
+                """,
+                (cutoff, cutoff),
+            ).rowcount
+            deleted_incidents = connection.execute(
+                f"DELETE FROM incidents WHERE status = 'resolved' AND last_seen < ?",
+                (cutoff,),
+            ).rowcount
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+        deleted = {
+            "incidents": deleted_incidents,
+            "occurrences": deleted_occurrences,
+            "deliveries": deleted_deliveries,
+        }
+        if any(deleted.values()):
+            with self.connect() as vacuum_connection:
+                vacuum_connection.execute("VACUUM")
+        return deleted
 
     def create_user(
         self,
@@ -403,6 +455,7 @@ class Database:
         alert_backoff_multiplier: float,
         velocity_alert_threshold: int = 50,
         velocity_alert_window_seconds: int = 60,
+        breadcrumbs: str = "[]",
     ) -> tuple[dict[str, Any], bool, str | None, bool]:
         now = self.now_fn()
         token = secrets.token_urlsafe(32)
@@ -411,10 +464,35 @@ class Database:
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
-                "SELECT * FROM incidents WHERE fingerprint = ? AND user_id = ?",
-                (incident_fingerprint, user_id),
+                """
+                INSERT INTO incidents (
+                    id, fingerprint, user_id, kind, message, stack, url, environment,
+                    release, proposal, first_seen, last_seen, approval_token_hash,
+                    approval_expires_at, notification_status, occurrences_since_last_alert,
+                    last_notification_attempt_at, alert_count, breadcrumbs
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'sending', 1, ?, 0, ?)
+                ON CONFLICT(fingerprint) DO UPDATE SET
+                    last_seen = excluded.last_seen,
+                    occurrences = incidents.occurrences + 1,
+                    occurrences_since_last_alert = incidents.occurrences_since_last_alert + 1,
+                    breadcrumbs = CASE
+                        WHEN excluded.breadcrumbs != '[]' THEN excluded.breadcrumbs
+                        ELSE incidents.breadcrumbs
+                    END
+                WHERE incidents.user_id = excluded.user_id
+                RETURNING *
+                """,
+                (
+                    incident_id, incident_fingerprint, user_id, kind, message, stack, url,
+                    environment, release, proposal, timestamp(now), timestamp(now),
+                    token_hash, expires, timestamp(now),
+                    breadcrumbs,
+                ),
             ).fetchone()
-            occurrence_incident_id = row["id"] if row else incident_id
+            if row is None:
+                raise RuntimeError("Incident fingerprint is already owned by another tenant")
+            is_new = row["id"] == incident_id
+            occurrence_incident_id = row["id"]
             connection.execute(
                 "INSERT INTO incident_occurrences (incident_id, occurred_at) VALUES (?, ?)",
                 (occurrence_incident_id, timestamp(now)),
@@ -431,7 +509,7 @@ class Database:
                 """,
                 (occurrence_incident_id, window_start),
             ).fetchone()["count"]
-            if row:
+            if not is_new:
                 regression = (
                     row["status"] == "resolved"
                     and is_newer_release(row["release"], release)
@@ -456,12 +534,10 @@ class Database:
                 connection.execute(
                     """
                     UPDATE incidents
-                    SET last_seen = ?, occurrences = occurrences + 1,
-                        occurrences_since_last_alert = occurrences_since_last_alert + 1,
-                        release = ?
+                    SET release = ?
                     WHERE id = ?
                     """,
-                    (timestamp(now), latest_release, row["id"]),
+                    (latest_release, row["id"]),
                 )
                 should_notify = False
                 status = "pending" if regression else row["notification_status"]
@@ -530,25 +606,7 @@ class Database:
                 incident["velocity_window_seconds"] = velocity_alert_window_seconds
                 incident["is_reminder"] = is_reminder
                 return incident, False, None, should_notify
-            connection.execute(
-                """
-                INSERT INTO incidents (
-                    id, fingerprint, kind, message, stack, url, environment, release,
-                    user_id, proposal, first_seen, last_seen, approval_token_hash,
-                    approval_expires_at, notification_status, occurrences_since_last_alert,
-                    last_notification_attempt_at, alert_count
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'sending', 1, ?, 0)
-                """,
-                (
-                    incident_id, incident_fingerprint, kind, message, stack, url,
-                    environment, release, user_id, proposal, timestamp(now), timestamp(now),
-                    token_hash, expires, timestamp(now),
-                ),
-            )
-            inserted = connection.execute(
-                "SELECT * FROM incidents WHERE id = ?", (incident_id,)
-            ).fetchone()
-            incident = dict(inserted)
+            incident = dict(row)
             incident["alert_occurrences"] = 1
             incident["alert_total_occurrences"] = 1
             incident["regression_alert"] = False

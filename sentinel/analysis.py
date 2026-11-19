@@ -21,6 +21,17 @@ _RELEASE_VERSION = re.compile(
 )
 _URL = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
 _CONTENT_HASH = re.compile(r"[.-][0-9a-f]{8,}(?=\.[a-z0-9]+(?:$|[?#]))", re.IGNORECASE)
+_SENSITIVE_VALUE = re.compile(
+    r"""(?i)(["']?(?:password|token|authorization|cookie|secret)["']?\s*[:=]\s*)
+    ([^\r\n,;}\]]+)""",
+    re.VERBOSE,
+)
+
+
+def scrub_sensitive_text(value: str | None) -> str | None:
+    if value is None:
+        return None
+    return _SENSITIVE_VALUE.sub(r"\1[REDACTED]", value)
 
 
 def sanitize_url(url: str | None) -> str | None:

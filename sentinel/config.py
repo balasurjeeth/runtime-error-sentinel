@@ -31,6 +31,7 @@ class Settings:
     generic_webhook_url: str | None
     velocity_alert_threshold: int
     velocity_alert_window_seconds: int
+    retention_days: int
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -65,6 +66,7 @@ class Settings:
             generic_webhook_url=optional("GENERIC_WEBHOOK_URL"),
             velocity_alert_threshold=int(os.getenv("VELOCITY_ALERT_THRESHOLD", "50")),
             velocity_alert_window_seconds=int(os.getenv("VELOCITY_ALERT_WINDOW_SECONDS", "60")),
+            retention_days=int(os.getenv("RETENTION_DAYS", "30")),
         )
 
     def validate(self) -> None:
@@ -86,6 +88,8 @@ class Settings:
             raise RuntimeError("VELOCITY_ALERT_THRESHOLD must be at least 1")
         if not 1 <= self.velocity_alert_window_seconds <= 3600:
             raise RuntimeError("VELOCITY_ALERT_WINDOW_SECONDS must be between 1 and 3600")
+        if not 1 <= self.retention_days <= 3650:
+            raise RuntimeError("RETENTION_DAYS must be between 1 and 3650")
         if bool(self.telegram_bot_token) != bool(self.telegram_chat_id):
             raise RuntimeError("TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID must be configured together")
         if self.telegram_bot_token and not _TELEGRAM_TOKEN.fullmatch(self.telegram_bot_token):

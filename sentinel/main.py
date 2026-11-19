@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import html
 import hmac
+import json
 import logging
+import math
 import secrets
 import sqlite3
 import uuid
@@ -10,24 +12,26 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 from typing import Annotated, Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 
-from sentinel.analysis import fingerprint, sanitize_url, suggest_fix
+from sentinel.analysis import fingerprint, sanitize_url, scrub_sensitive_text, suggest_fix
 from sentinel.config import Settings
 from sentinel.database import Database
 from sentinel.models import (
     ApprovalDecision,
     ApprovalToken,
+    BeaconErrorReport,
     ErrorReport,
     IncidentStatusUpdate,
     UserCreate,
 )
 from sentinel.notifications import notify_new_incident
+from sentinel.ratelimit import TokenBucketRateLimiter
 
 logger = logging.getLogger("sentinel")
-MAX_REQUEST_BYTES = 24 * 1024
+MAX_REQUEST_BYTES = 64 * 1024
 
 
 class RequestSizeLimitMiddleware:
@@ -65,10 +69,46 @@ class RequestSizeLimitMiddleware:
         await self.app(scope, replay_body, send)
 
 
+class IngestionGuardrailsMiddleware:
+    def __init__(self, app, rate_limiter: TokenBucketRateLimiter, allowed_origins: tuple[str, ...]):
+        self.app = app
+        self.rate_limiter = rate_limiter
+        self.allowed_origins = allowed_origins
+
+    async def __call__(self, scope, receive, send):
+        if (
+            scope["type"] == "http"
+            and scope["method"] == "POST"
+            and scope["path"] in {"/v1/errors", "/v1/errors/beacon"}
+        ):
+            headers = {key.lower(): value for key, value in scope.get("headers", [])}
+            origin = headers.get(b"origin", b"").decode("latin-1")
+            if not origin or origin not in self.allowed_origins:
+                response = JSONResponse({"detail": "Origin is not allowed"}, status_code=403)
+                await response(scope, receive, send)
+                return
+
+            client = scope.get("client")
+            client_ip = client[0] if client else "unknown"
+            retry_after = self.rate_limiter.consume(
+                [(f"ip:{client_ip}", 120, 2.0)]
+            )
+            if retry_after is not None:
+                response = JSONResponse(
+                    {"detail": "Ingestion rate limit exceeded"},
+                    status_code=429,
+                    headers={"Retry-After": str(max(1, math.ceil(retry_after)))},
+                )
+                await response(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
 def public_incident(incident: dict[str, Any]) -> dict[str, Any]:
-    return {
-        key: incident[key]
-        for key in (
+    incident_data = {
+        key: value
+        for key, value in incident.items()
+        if key in (
             "id", "kind", "message", "stack", "url", "environment", "release",
             "proposal", "first_seen", "last_seen", "occurrences",
             "approval_status", "notification_status", "notifications_sent",
@@ -76,6 +116,8 @@ def public_incident(incident: dict[str, Any]) -> dict[str, Any]:
             "backoff_count", "alert_count", "is_regression",
         )
     }
+    incident_data["breadcrumbs"] = json.loads(incident.get("breadcrumbs") or "[]")
+    return incident_data
 
 
 def create_app(settings: Settings | None = None, database: Database | None = None) -> FastAPI:
@@ -99,6 +141,7 @@ def create_app(settings: Settings | None = None, database: Database | None = Non
             telegram_chat_id=config.telegram_chat_id,
             generic_webhook_url=config.generic_webhook_url,
         )
+        db.prune(config.retention_days)
         yield
 
     app = FastAPI(
@@ -108,15 +151,22 @@ def create_app(settings: Settings | None = None, database: Database | None = Non
         lifespan=lifespan,
     )
     app.state.database = db
+    ingest_rate_limiter = TokenBucketRateLimiter()
+    app.state.ingest_rate_limiter = ingest_rate_limiter
     if config.allowed_origins:
         app.add_middleware(
             CORSMiddleware,
             allow_origins=list(config.allowed_origins),
             allow_methods=["GET", "POST"],
-            allow_headers=["Content-Type", "X-Ingest-Key", "X-Admin-Key"],
+            allow_headers=["Content-Type", "X-Sentinel-Key", "X-Admin-Key"],
         )
 
     app.add_middleware(RequestSizeLimitMiddleware, max_bytes=MAX_REQUEST_BYTES)
+    app.add_middleware(
+        IngestionGuardrailsMiddleware,
+        rate_limiter=ingest_rate_limiter,
+        allowed_origins=config.allowed_origins,
+    )
 
     def require_key(provided: str | None, expected: str, header_name: str) -> None:
         if not expected:
@@ -127,7 +177,7 @@ def create_app(settings: Settings | None = None, database: Database | None = Non
             raise HTTPException(status_code=401, detail=f"Invalid {header_name}")
 
     def ingest_auth(
-        key: Annotated[str | None, Header(alias="X-Ingest-Key")] = None,
+        key: Annotated[str | None, Header(alias="X-Sentinel-Key")] = None,
     ) -> dict[str, Any]:
         if key is None:
             raise HTTPException(status_code=401, detail="Invalid ingest key")
@@ -151,29 +201,59 @@ def create_app(settings: Settings | None = None, database: Database | None = Non
     ) -> None:
         require_key(key, config.admin_api_key, "platform admin key")
 
-    @app.get("/healthz")
-    def health() -> dict[str, str]:
-        return {"status": "ok"}
+    def validate_ingest_origin(request: Request) -> None:
+        origin = request.headers.get("origin")
+        if not origin or origin not in config.allowed_origins:
+            raise HTTPException(status_code=403, detail="Origin is not allowed")
 
-    @app.post("/v1/errors", status_code=202)
-    def report_error(
+    def ingest_report(
         report: ErrorReport,
-        user: dict[str, Any] = Depends(ingest_auth),
+        user: dict[str, Any],
     ) -> dict[str, Any]:
-        clean_url = sanitize_url(report.url)
-        # 2026-11-11: Identical errors from different owners remain separate incidents.
+        kind = (scrub_sensitive_text(report.kind) or "").strip()
+        message = (scrub_sensitive_text(report.message) or "").strip()
+        stack = scrub_sensitive_text(report.stack)
+        clean_url = scrub_sensitive_text(sanitize_url(report.url))
+        environment = scrub_sensitive_text(report.environment)
+        release = scrub_sensitive_text(report.release)
+        breadcrumbs = []
+        for breadcrumb in report.breadcrumbs:
+            clean_breadcrumb = {
+                "type": breadcrumb.type,
+                "message": scrub_sensitive_text(breadcrumb.message),
+                "url": scrub_sensitive_text(sanitize_url(breadcrumb.url)),
+                "method": scrub_sensitive_text(breadcrumb.method),
+                "status": breadcrumb.status,
+            }
+            breadcrumbs.append({
+                key: value for key, value in clean_breadcrumb.items() if value is not None
+            })
+
+        incident_fingerprint = fingerprint(
+            kind, message, stack, tenant_id=user["id"]
+        )
+        retry_after = app.state.ingest_rate_limiter.consume(
+            [(f"fingerprint:{user['id']}:{incident_fingerprint}", 20, 1 / 3)]
+        )
+        if retry_after is not None:
+            raise HTTPException(
+                status_code=429,
+                detail="Ingestion rate limit exceeded",
+                headers={"Retry-After": str(max(1, math.ceil(retry_after)))},
+            )
+
+        # Identical errors from different owners remain separate incidents.
         incident, is_new, token, should_notify = db.record(
             incident_id=str(uuid.uuid4()),
-            incident_fingerprint=fingerprint(
-                report.kind, report.message, report.stack, tenant_id=user["id"]
-            ),
-            kind=report.kind,
-            message=report.message.strip(),
-            stack=report.stack,
+            incident_fingerprint=incident_fingerprint,
+            kind=kind,
+            message=message,
+            stack=stack,
             url=clean_url,
-            environment=report.environment,
-            release=report.release,
-            proposal=suggest_fix(report.kind, report.message, report.stack),
+            environment=environment,
+            release=release,
+            breadcrumbs=json.dumps(breadcrumbs, separators=(",", ":")),
+            proposal=suggest_fix(kind, message, stack),
             user_id=user["id"],
             alert_enabled=bool(
                 user["email"]
@@ -227,6 +307,33 @@ def create_app(settings: Settings | None = None, database: Database | None = Non
             if notification_status == "failed":
                 logger.error("Incident %s was stored but all notification channels failed", incident["id"])
         return {"incident": public_incident(incident), "created": is_new}
+
+    @app.get("/healthz")
+    def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.post("/v1/errors", status_code=202)
+    def report_error(
+        report: ErrorReport,
+        request: Request,
+        user: dict[str, Any] = Depends(ingest_auth),
+    ) -> dict[str, Any]:
+        validate_ingest_origin(request)
+        return ingest_report(report, user)
+
+    @app.post("/v1/errors/beacon", status_code=202)
+    def report_error_beacon(
+        report: BeaconErrorReport,
+        request: Request,
+    ) -> dict[str, Any]:
+        validate_ingest_origin(request)
+        user = db.get_user_by_key(report.project_token, "ingest")
+        if user is None:
+            raise HTTPException(status_code=401, detail="Invalid project token")
+        normalized_report = ErrorReport.model_validate(
+            report.model_dump(exclude={"project_token"})
+        )
+        return ingest_report(normalized_report, user)
 
     @app.get("/v1/errors")
     def list_errors(
