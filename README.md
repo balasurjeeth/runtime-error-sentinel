@@ -32,38 +32,44 @@ you've decided to enable monitoring:
 <script>
   RuntimeErrorSentinel.init({
     endpoint: "https://your-sentinel.example.com",
-    ingestKey: "your-public-ingest-key",
+    projectToken: "your-public-project-token",
     environment: "production",
     release: "web-2026.11.09"
   });
 </script>
 ```
 
-The small browser client reports uncaught `error` and
-`unhandledrejection` events to `POST /v1/errors`. It sends the page URL without
-query parameters or fragments. The ingest key is intentionally usable in a
-browser: it can submit reports only, never list incidents or approve proposals.
-Set `ALLOWED_ORIGINS` to the exact origins of your web apps. The client does not
-capture console output, network traffic, form data, or user identity. Install it
-only where you have permission to monitor, and make any required privacy
-disclosures to your users.
+  For provisioned tenants, use the one-time `ingest_api_key` value as
+  `projectToken`.
 
-After `RuntimeErrorSentinel.init()` runs, browser reporting stays active for
-that page until it is unloaded or `RuntimeErrorSentinel.destroy()` is called.
-The browser client keeps a bounded in-memory cache and suppresses matching
-reports for 10 seconds per tab, limiting event-handler error storms before
-network requests are made. The cache is cleared when monitoring is initialized
-or destroyed. It trims oversized reports and omits the page URL's query and
-fragment; each request body is capped at 16 KiB. Reports use authenticated
-`fetch` with `keepalive: true`, allowing an in-flight request to continue
-during page teardown. `sendBeacon` cannot attach the required `X-Ingest-Key`
-header, so it is not used; unload delivery remains best-effort and is not
-guaranteed by browsers.
+The browser client reports uncaught `error` and `unhandledrejection` events to
+`POST /v1/errors`. A bounded 20-item breadcrumb buffer records clicks by element
+type, console warnings, and fetch/XHR methods, sanitized URLs, and status codes.
+It does not capture form values, request/response headers, or user identity.
+Diagnostic text is scrubbed for password, token, authorization, cookie, and
+secret values before it is stored. The public project token can submit reports
+only, never list incidents or approve proposals. Set `ALLOWED_ORIGINS` to the
+exact origins of your web apps; ingestion rejects missing or unlisted Origin
+headers. Origin checks are a browser guardrail, not a substitute for the
+low-privilege project token or rate limits. Install the client only where you
+have permission to monitor, and make any required privacy disclosures.
+
+After initialization, browser reporting stays active until the page unloads or
+`RuntimeErrorSentinel.destroy()` is called. Matching reports are deduplicated
+for 10 seconds per tab. Failed network, 429, and server-error reports are kept
+in a bounded `localStorage` queue and retried on reconnect, reinitialization, or
+with a five-second retry cadence. Queue writes are best-effort when browser
+storage is unavailable. Requests use `fetch` with `keepalive: true`; when the
+page becomes hidden or unloads, pending and queued reports are also sent with
+`navigator.sendBeacon()` where available. Since sendBeacon cannot set custom
+headers, it targets `POST /v1/errors/beacon` and includes the low-privilege
+project token in the JSON body; the same Origin and token checks apply. The
+browser payload is capped at 48 KiB and the server accepts at most 64 KiB.
 
 The server groups matching errors into one incident. Fingerprints normalize
 URL query strings/fragments, common content hashes in asset filenames, UUIDs,
-and ISO or Unix timestamps in messages and the leading stack frames. The
-original message and stack are retained for diagnosis. This is continuous event
+and ISO or Unix timestamps in messages and the leading stack frames. Sensitive
+key/value pairs are redacted before persistence. This is continuous event
 reporting while the app is running, not a background browser process or a code
 debugger.
 
@@ -71,19 +77,27 @@ Server applications can submit the same JSON format directly:
 
 ```http
 POST /v1/errors
-X-Ingest-Key: your-public-ingest-key
+X-Sentinel-Key: your-public-project-token
+Origin: https://app.example.com
 Content-Type: application/json
 
 {"kind":"server.exception","message":"KeyError: customer_id","stack":"...","url":"https://app.example.com/orders"}
 ```
 
-`kind` and `message` are required; `stack`, `url`, `environment`, and `release`
-are optional. Payload fields are length-limited. Reports with the same normalized
+`kind` and `message` are required; `stack`, `url`, `environment`, `release`, and
+up to 20 `breadcrumbs` are optional. `X-Sentinel-Key` and an allowed `Origin`
+are required. Payload fields are length-limited. Reports with the same normalized
 error kind, message, and top three stack frames share an incident and increment
 its occurrence count. Fingerprints strip numeric IDs, UUIDs, timestamps, hex
-addresses, URL query/fragment values, and common asset hashes before hashing;
-stored diagnostic messages and stack traces remain unchanged. By default, SMTP
-or the configured webhooks send alerts for new incidents. Repeat reports are
+addresses, URL query/fragment values, and common asset hashes before hashing.
+Sensitive key/value pairs in messages, stacks, and breadcrumb text are redacted
+before hashing and storage. Ingestion enforces a 64 KiB body limit, a per-IP
+token bucket (120-request burst, refilling at two requests/second), and a
+per-tenant fingerprint bucket (20-request burst, refilling at one request per
+three seconds). Rate-limited requests receive `429` and a `Retry-After` header.
+Buckets are process-local; multi-worker deployments should enforce shared rate
+limits at the gateway as well.
+By default, SMTP or the configured webhooks send alerts for new incidents. Repeat reports are
 throttled with exponential backoff and stable per-incident jitter. Set
 `ALERT_REPEAT_INTERVAL_SECONDS` to at least 60 to enable cadence reminders.
 The multiplier defaults to `2.0`: with a five-minute base, the first reminder
@@ -185,7 +199,7 @@ suggestion. Read-only email links are incident-scoped and expire after seven day
 | `INGEST_API_KEY` | Yes | Default owner's public/write-only browser and server reporting credential |
 | `ADMIN_API_KEY` | Yes | Default owner admin key and trusted platform provisioning key |
 | `DATABASE_PATH` | No | SQLite file path; defaults to `./data/errors.db` |
-| `ALLOWED_ORIGINS` | No | Comma-separated exact browser origins; empty disables CORS |
+| `ALLOWED_ORIGINS` | No | Comma-separated exact allowed origins; required for ingestion. Empty rejects ingestion and disables CORS. |
 | `PUBLIC_BASE_URL` | For email links | Public service URL, with no trailing slash |
 | `ALERT_EMAIL` | No | Default owner's recipient for new-incident email alerts |
 | `SMTP_HOST` | With `ALERT_EMAIL` | SMTP server |
@@ -201,6 +215,7 @@ suggestion. Read-only email links are incident-scoped and expire after seven day
 | `GENERIC_WEBHOOK_URL` | No | Default owner's public HTTPS JSON webhook |
 | `VELOCITY_ALERT_THRESHOLD` | No | Number of events in the rolling window that triggers a spike alert (default `50`; alert fires above the threshold) |
 | `VELOCITY_ALERT_WINDOW_SECONDS` | No | Rolling velocity window in seconds (default `60`; maximum `3600`) |
+| `RETENTION_DAYS` | No | Startup cleanup age in days (default `30`; maximum `3650`). Resolved incidents, older occurrence records, and old delivery-audit rows are pruned. |
 
 Use separate, randomly generated API keys of at least 32 characters and store them as environment secrets.
 The service fails closed when either key is missing. Notification failures are
@@ -210,8 +225,16 @@ on network errors, HTTP 429, and server errors. Every channel attempt records
 its attempt number, delivery result, and HTTP status (when applicable) in
 `alert_deliveries`; inspect these owner-scoped records with
 `GET /v1/errors/{id}/deliveries`. Errors remain stored regardless of delivery.
-SQLite is suitable for a single service instance with a persistent disk. Back up
-the database and restrict disk and admin-key access.
+SQLite uses WAL mode, normal synchronous writes, foreign-key enforcement, and a
+5-second busy timeout on every connection. Deduplication updates the incident
+and its occurrence count with one atomic upsert. At startup, records older than
+`RETENTION_DAYS` are pruned: resolved incidents and their history are deleted,
+as are old occurrences and delivery-audit rows. The database is vacuumed when
+pruning removes data to reclaim disk space. Open incidents are retained. The
+cleanup runs at startup, not continuously, so regularly restart the service or
+run it on a deployment with a controlled lifecycle to apply retention. SQLite
+is suitable for a single service instance with a persistent disk. Back up the
+database and restrict disk and admin-key access.
 
 **How long does it run?** The service monitors continuously for as long as its
 host keeps the deployment healthy; there is no built-in session time limit.
@@ -223,9 +246,6 @@ operations use a 10-second timeout. Webhook requests also use a 10-second
 timeout per attempt and may retry three times; configured channels are called
 sequentially, so the reporting request waits for the notification attempts to
 finish. Notification failures are recorded rather than discarding the incident.
-The database has no automatic incident-retention
-policy, so stored incidents remain until an operator manages the database or
-configures external retention.
 
 ## Deploy on Render
 
@@ -240,7 +260,8 @@ successfully started the service.
 ## API
 
 - `GET /healthz` — readiness check
-- `POST /v1/errors` — report an error (`X-Ingest-Key`)
+- `POST /v1/errors` — report an error (`X-Sentinel-Key` and allowed `Origin`)
+- `POST /v1/errors/beacon` — browser-unload report (token in JSON body; allowed `Origin`)
 - `GET /v1/errors` and `GET /v1/errors/{id}` — inspect incidents (`X-Admin-Key`)
 - `GET /v1/errors/{id}/deliveries` — inspect channel delivery attempts (`X-Admin-Key`)
 - `POST /v1/errors/{id}/approval` — explicitly approve or reject (`X-Admin-Key`)

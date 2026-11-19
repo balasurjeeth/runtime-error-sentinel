@@ -22,6 +22,7 @@ from sentinel.notifications import (
     _send_webhook_attempt,
     notify_new_incident,
 )
+from sentinel.ratelimit import TokenBucketRateLimiter
 
 
 class FakeClock:
@@ -58,6 +59,7 @@ def make_settings(database_path, **overrides):
         generic_webhook_url=None,
         velocity_alert_threshold=50,
         velocity_alert_window_seconds=60,
+        retention_days=30,
     )
     return replace(settings, **overrides)
 
@@ -76,7 +78,10 @@ def report(
 ):
     return client.post(
         "/v1/errors",
-        headers={"X-Ingest-Key": "ingest-test-key-for-unit-tests-only-32"},
+        headers={
+            "X-Sentinel-Key": "ingest-test-key-for-unit-tests-only-32",
+            "Origin": "https://app.example.test",
+        },
         json={
             "kind": "browser.error",
             "message": message,
@@ -101,6 +106,144 @@ def test_ingestion_deduplicates_and_removes_url_query_and_fragment(client):
     assert first_incident["url"] == "https://app.test/items"
     assert first_incident["approval_status"] == "pending"
     assert first_incident["notification_status"] == "disabled"
+
+
+def test_ingestion_requires_project_token_and_allowlisted_origin(client):
+    payload = {"kind": "browser.error", "message": "blocked report"}
+    assert client.post(
+        "/v1/errors",
+        headers={"Origin": "https://app.example.test"},
+        json=payload,
+    ).status_code == 401
+    assert client.post(
+        "/v1/errors",
+        headers={"X-Sentinel-Key": "ingest-test-key-for-unit-tests-only-32"},
+        json=payload,
+    ).status_code == 403
+    assert client.post(
+        "/v1/errors",
+        headers={
+            "X-Sentinel-Key": "ingest-test-key-for-unit-tests-only-32",
+            "Origin": "https://attacker.example",
+        },
+        json=payload,
+    ).status_code == 403
+
+
+def test_sensitive_diagnostic_values_are_scrubbed_before_storage(client):
+    response = client.post(
+        "/v1/errors",
+        headers={
+            "X-Sentinel-Key": "ingest-test-key-for-unit-tests-only-32",
+            "Origin": "https://app.example.test",
+            "Authorization": "Bearer request-header-secret",
+            "Cookie": "session=request-cookie-secret",
+        },
+        json={
+            "kind": "browser.error",
+            "message": "failed password=message-secret",
+            "stack": (
+                "at run (app.js:1:2)\n"
+                "locals={'password': 'local-secret', "
+                "'Authorization': 'Bearer local-header-secret'}"
+            ),
+            "breadcrumbs": [
+                {"type": "console.warn", "message": "token=breadcrumb-secret"},
+                {
+                    "type": "fetch",
+                    "url": "https://api.example.test/items?token=url-secret",
+                    "method": "GET",
+                    "status": 503,
+                },
+            ],
+        },
+    )
+    assert response.status_code == 202
+    incident = response.json()["incident"]
+    stored = json.dumps(incident)
+    for secret in (
+        "message-secret",
+        "local-secret",
+        "local-header-secret",
+        "breadcrumb-secret",
+        "url-secret",
+        "request-header-secret",
+        "request-cookie-secret",
+    ):
+        assert secret not in stored
+    assert "[REDACTED]" in incident["message"]
+    assert "[REDACTED]" in incident["stack"]
+    assert len(incident["breadcrumbs"]) == 2
+    assert incident["breadcrumbs"][1]["url"] == "https://api.example.test/items"
+    with client.app.state.database.connect() as connection:
+        stored = connection.execute(
+            "SELECT kind, message, stack, url, breadcrumbs FROM incidents WHERE id = ?",
+            (incident["id"],),
+        ).fetchone()
+    assert all(
+        secret not in json.dumps(dict(stored))
+        for secret in (
+            "message-secret",
+            "local-secret",
+            "local-header-secret",
+            "breadcrumb-secret",
+            "url-secret",
+            "request-header-secret",
+            "request-cookie-secret",
+        )
+    )
+
+
+def test_fingerprint_token_bucket_returns_retry_after(client):
+    response = None
+    for _ in range(20):
+        response = report(client, message="rate-limited error")
+        assert response.status_code == 202
+    limited = report(client, message="rate-limited error")
+    assert limited.status_code == 429
+    assert limited.headers["retry-after"] == "3"
+
+
+def test_ip_token_bucket_limits_requests_before_authentication(client):
+    headers = {"Origin": "https://app.example.test"}
+    limited = None
+    for _ in range(140):
+        response = client.post(
+            "/v1/errors",
+            headers=headers,
+            json={"kind": "browser.error", "message": "missing project token"},
+        )
+        if response.status_code == 429:
+            limited = response
+            break
+        assert response.status_code == 401
+    assert limited is not None
+    assert int(limited.headers["retry-after"]) >= 1
+
+
+def test_token_bucket_refills_without_sleeping():
+    current_time = [100.0]
+    limiter = TokenBucketRateLimiter(now_fn=lambda: current_time[0])
+    limit = [("client", 2, 1.0)]
+    assert limiter.consume(limit) is None
+    assert limiter.consume(limit) is None
+    assert limiter.consume(limit) == 1.0
+    current_time[0] += 1
+    assert limiter.consume(limit) is None
+
+
+def test_beacon_endpoint_authenticates_body_token_and_origin(client):
+    response = client.post(
+        "/v1/errors/beacon",
+        headers={"Origin": "https://app.example.test"},
+        json={
+            "project_token": "ingest-test-key-for-unit-tests-only-32",
+            "kind": "browser.error",
+            "message": "delivered by beacon",
+        },
+    )
+    assert response.status_code == 202
+    assert response.json()["incident"]["message"] == "delivered by beacon"
 
 
 def test_fingerprint_ignores_volatile_urls_uuids_and_timestamps():
@@ -160,7 +303,10 @@ def test_reminder_interval_doubles_with_stable_jitter_and_24_hour_cap():
 
 
 def test_reports_with_volatile_identifiers_share_an_incident(client):
-    headers = {"X-Ingest-Key": "ingest-test-key-for-unit-tests-only-32"}
+    headers = {
+        "X-Sentinel-Key": "ingest-test-key-for-unit-tests-only-32",
+        "Origin": "https://app.example.test",
+    }
     reports = [
         {
             "kind": "browser.error",
@@ -314,7 +460,61 @@ def test_concurrent_expired_incident_reports_send_one_reminder(tmp_path, monkeyp
 
         assert all(response.status_code == 202 for response in responses)
         assert all(response.json()["incident"]["id"] == incident_id for response in responses)
+        assert test_client.app.state.database.get(incident_id)["occurrences"] == 11
         assert len(sent) - sends_before_concurrent_reports == 1
+
+
+def test_each_database_connection_enables_sqlite_concurrency_pragmas(tmp_path):
+    database = Database(str(tmp_path / "pragmas.db"))
+    database.initialize()
+    with database.connect() as connection:
+        assert connection.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+        assert connection.execute("PRAGMA synchronous").fetchone()[0] == 1
+        assert connection.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+        assert connection.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+
+
+def test_startup_retention_prunes_resolved_incidents_and_old_history(tmp_path):
+    clock = FakeClock()
+    settings = make_settings(tmp_path / "retention.db", retention_days=30)
+    database = Database(settings.database_path, now_fn=clock)
+    with TestClient(create_app(settings, database)) as test_client:
+        resolved_id = report(test_client, message="resolved error").json()["incident"]["id"]
+        open_id = report(test_client, message="still active error").json()["incident"]["id"]
+        test_client.post(
+            f"/v1/errors/{resolved_id}/status",
+            headers={"X-Admin-Key": settings.admin_api_key},
+            json={"status": "resolved"},
+        )
+        old = timestamp(clock() - timedelta(days=31))
+        recent = timestamp(clock() + timedelta(days=31))
+        with database.connect() as connection:
+            for incident_id in (resolved_id, open_id):
+                connection.execute(
+                    "INSERT INTO incident_occurrences (incident_id, occurred_at) VALUES (?, ?)",
+                    (incident_id, old),
+                )
+            connection.execute(
+                """
+                INSERT INTO alert_deliveries
+                    (incident_id, user_id, channel, attempt, delivered, created_at)
+                VALUES (?, 'default', 'email', 1, 1, ?), (?, 'default', 'email', 1, 1, ?)
+                """,
+                (open_id, old, open_id, recent),
+            )
+        clock.advance(days=31)
+    with TestClient(create_app(settings, database)):
+        pass
+
+    assert database.get(resolved_id) is None
+    assert database.get(open_id) is not None
+    with database.connect() as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM incident_occurrences"
+        ).fetchone()[0] == 0
+        assert connection.execute(
+            "SELECT COUNT(*) FROM alert_deliveries WHERE incident_id = ?", (open_id,)
+        ).fetchone()[0] == 1
 
 
 def test_velocity_alert_triggers_once_per_rolling_window(tmp_path, monkeypatch):
@@ -616,7 +816,10 @@ def test_tenants_have_isolated_incidents_and_credentials(tmp_path, monkeypatch):
         primary_incident = report(test_client).json()["incident"]
         second_report = test_client.post(
             "/v1/errors",
-            headers={"X-Ingest-Key": account["ingest_api_key"]},
+            headers={
+                "X-Sentinel-Key": account["ingest_api_key"],
+                "Origin": "https://app.example.test",
+            },
             json={
                 "kind": "browser.error",
                 "message": "TypeError: Cannot read properties of undefined",
@@ -695,7 +898,10 @@ def test_new_tenant_alerts_route_to_their_owner(tmp_path, monkeypatch):
             },
         ).json()
         report(test_client)
-        tenant_headers = {"X-Ingest-Key": account["ingest_api_key"]}
+        tenant_headers = {
+            "X-Sentinel-Key": account["ingest_api_key"],
+            "Origin": "https://app.example.test",
+        }
         tenant_payload = {"kind": "server.exception", "message": "KeyError: customer_id"}
         test_client.post(
             "/v1/errors",
@@ -1062,13 +1268,19 @@ def test_default_backoff_multiplier_is_validated():
 def test_invalid_report_and_request_size_are_rejected(client):
     assert client.post(
         "/v1/errors",
-        headers={"X-Ingest-Key": "ingest-test-key-for-unit-tests-only-32"},
+        headers={
+            "X-Sentinel-Key": "ingest-test-key-for-unit-tests-only-32",
+            "Origin": "https://app.example.test",
+        },
         json={"kind": "", "message": "bad"},
     ).status_code == 422
     assert client.post(
         "/v1/errors",
-        headers={"X-Ingest-Key": "ingest-test-key-for-unit-tests-only-32"},
-        content='{"kind":"error","message":"' + ("x" * (25 * 1024)) + '"}',
+        headers={
+            "X-Sentinel-Key": "ingest-test-key-for-unit-tests-only-32",
+            "Origin": "https://app.example.test",
+        },
+        content='{"kind":"error","message":"' + ("x" * (65 * 1024)) + '"}',
     ).status_code == 413
 
 
@@ -1078,7 +1290,7 @@ def test_cors_is_restricted_to_configured_origin(client):
         headers={
             "Origin": "https://app.example.test",
             "Access-Control-Request-Method": "POST",
-            "Access-Control-Request-Headers": "x-ingest-key,content-type",
+            "Access-Control-Request-Headers": "x-sentinel-key,content-type",
         },
     )
     denied = client.options(
@@ -1086,7 +1298,7 @@ def test_cors_is_restricted_to_configured_origin(client):
         headers={
             "Origin": "https://attacker.example",
             "Access-Control-Request-Method": "POST",
-            "Access-Control-Request-Headers": "x-ingest-key,content-type",
+            "Access-Control-Request-Headers": "x-sentinel-key,content-type",
         },
     )
     assert allowed.headers.get("access-control-allow-origin") == "https://app.example.test"

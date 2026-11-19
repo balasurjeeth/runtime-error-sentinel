@@ -11,6 +11,8 @@ services:
         value: 3.11.10
       - key: DATABASE_PATH
         value: /var/data/errors.db
+      - key: RETENTION_DAYS
+        value: 30
       - key: INGEST_API_KEY
         generateValue: true
       - key: ADMIN_API_KEY

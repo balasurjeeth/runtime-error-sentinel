@@ -7,6 +7,16 @@ from sentinel.config import (
 )
 
 
+class Breadcrumb(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: str = Field(pattern="^(click|console.warn|fetch|xhr)$")
+    message: str | None = Field(default=None, max_length=500)
+    url: str | None = Field(default=None, max_length=2048)
+    method: str | None = Field(default=None, max_length=16)
+    status: int | None = Field(default=None, ge=100, le=599)
+
+
 class ErrorReport(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -16,6 +26,11 @@ class ErrorReport(BaseModel):
     url: str | None = Field(default=None, max_length=2048)
     environment: str | None = Field(default=None, max_length=80)
     release: str | None = Field(default=None, max_length=120)
+    breadcrumbs: list[Breadcrumb] = Field(default_factory=list, max_length=20)
+
+
+class BeaconErrorReport(ErrorReport):
+    project_token: str = Field(min_length=32, max_length=128)
 
 
 class ApprovalDecision(BaseModel):
