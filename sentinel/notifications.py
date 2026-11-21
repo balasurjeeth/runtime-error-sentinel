@@ -343,6 +343,14 @@ def notify_new_incident(
         f"Kind: {incident['kind']}",
         f"Message: {incident['message']}",
         f"Suggested next step: {incident['proposal']}",
+        (
+            f"AI root-cause hint: {incident['root_cause_hint']}"
+            if incident.get("root_cause_hint") else ""
+        ),
+        (
+            f"AI suggested fix: {incident['suggested_fix']}"
+            if incident.get("suggested_fix") else ""
+        ),
         "",
         "No code was changed. Only the owner can approve or reject this proposal.",
     ]

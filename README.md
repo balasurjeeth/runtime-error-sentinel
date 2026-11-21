@@ -39,8 +39,8 @@ you've decided to enable monitoring:
 </script>
 ```
 
-  For provisioned tenants, use the one-time `ingest_api_key` value as
-  `projectToken`.
+For provisioned tenants, use the one-time `ingest_api_key` value as
+`projectToken`.
 
 The browser client reports uncaught `error` and `unhandledrejection` events to
 `POST /v1/errors`. A bounded 20-item breadcrumb buffer records clicks by element
@@ -216,6 +216,8 @@ suggestion. Read-only email links are incident-scoped and expire after seven day
 | `VELOCITY_ALERT_THRESHOLD` | No | Number of events in the rolling window that triggers a spike alert (default `50`; alert fires above the threshold) |
 | `VELOCITY_ALERT_WINDOW_SECONDS` | No | Rolling velocity window in seconds (default `60`; maximum `3600`) |
 | `RETENTION_DAYS` | No | Startup cleanup age in days (default `30`; maximum `3650`). Resolved incidents, older occurrence records, and old delivery-audit rows are pruned. |
+| `AI_TRIAGE_MODEL` | No | Opt in to asynchronous local Ollama triage, for example `qwen2.5:3b`; unset disables AI and sends no diagnostic data to a model. |
+| `AI_TRIAGE_ALERT_WAIT_SECONDS` | No | Maximum time an alert waits for local triage results (default `2`; maximum `10`). Background triage continues if this wait expires. |
 
 Use separate, randomly generated API keys of at least 32 characters and store them as environment secrets.
 The service fails closed when either key is missing. Notification failures are
@@ -235,6 +237,17 @@ cleanup runs at startup, not continuously, so regularly restart the service or
 run it on a deployment with a controlled lifecycle to apply retention. SQLite
 is suitable for a single service instance with a persistent disk. Back up the
 database and restrict disk and admin-key access.
+
+**Optional local AI triage:** Set `AI_TRIAGE_MODEL` only when Ollama is running
+on the same host at `http://127.0.0.1:11434`. New unique incidents are sent to
+that local model asynchronously with the scrubbed error message, stack, and
+recent breadcrumbs. The worker stores a concise `root_cause_hint` and
+`suggested_fix` per incident; alerts wait for up to
+`AI_TRIAGE_ALERT_WAIT_SECONDS` for the first result so it can be included in the
+initial notification. If local inference takes longer, the result is still
+stored in the background and appears in incident reads and later alerts. AI
+triage is advisory, never edits code or approves a proposal, and is disabled by
+default. No external LLM endpoint is configured or contacted.
 
 **How long does it run?** The service monitors continuously for as long as its
 host keeps the deployment healthy; there is no built-in session time limit.

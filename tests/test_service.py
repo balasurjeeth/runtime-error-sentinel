@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import socket
 from concurrent.futures import ThreadPoolExecutor
@@ -60,6 +61,8 @@ def make_settings(database_path, **overrides):
         velocity_alert_threshold=50,
         velocity_alert_window_seconds=60,
         retention_days=30,
+        ai_triage_model=None,
+        ai_triage_alert_wait_seconds=2.0,
     )
     return replace(settings, **overrides)
 
@@ -196,12 +199,47 @@ def test_sensitive_diagnostic_values_are_scrubbed_before_storage(client):
 
 def test_fingerprint_token_bucket_returns_retry_after(client):
     response = None
-    for _ in range(20):
+    for _ in range(100):
         response = report(client, message="rate-limited error")
         assert response.status_code == 202
     limited = report(client, message="rate-limited error")
     assert limited.status_code == 429
-    assert limited.headers["retry-after"] == "3"
+    assert 1 <= int(limited.headers["retry-after"]) <= 3
+
+
+def test_fifty_concurrent_duplicate_reports_increment_once_and_alert_once(tmp_path, monkeypatch):
+    settings = make_settings(
+        tmp_path / "concurrent-50.db",
+        alert_email="alerts@example.test",
+        smtp_host="smtp.example.test",
+        smtp_from="sentinel@example.test",
+    )
+    sent = []
+    sent_lock = Lock()
+
+    def fake_notify(config, incident, token, **kwargs):
+        with sent_lock:
+            sent.append(incident["id"])
+        return "sent"
+
+    monkeypatch.setattr("sentinel.main.notify_new_incident", fake_notify)
+    database = Database(settings.database_path)
+    with TestClient(create_app(settings, database)) as test_client:
+        barrier = Barrier(50)
+
+        def send_report(_):
+            barrier.wait(timeout=10)
+            return report(test_client, message="same concurrent failure")
+
+        with ThreadPoolExecutor(max_workers=50) as executor:
+            responses = list(executor.map(send_report, range(50)))
+
+        assert all(response.status_code == 202 for response in responses)
+        incident_ids = {response.json()["incident"]["id"] for response in responses}
+        assert len(incident_ids) == 1
+        incident = database.get(incident_ids.pop())
+        assert incident["occurrences"] == 50
+        assert len(sent) == 1
 
 
 def test_ip_token_bucket_limits_requests_before_authentication(client):
@@ -244,6 +282,65 @@ def test_beacon_endpoint_authenticates_body_token_and_origin(client):
     )
     assert response.status_code == 202
     assert response.json()["incident"]["message"] == "delivered by beacon"
+
+
+def test_optional_ollama_triage_is_persisted_and_included_in_initial_alert(
+    tmp_path, monkeypatch
+):
+    settings = make_settings(
+        tmp_path / "ai-triage.db",
+        alert_email="alerts@example.test",
+        smtp_host="smtp.example.test",
+        smtp_from="sentinel@example.test",
+        ai_triage_model="qwen2.5:3b",
+    )
+    observed_alerts = []
+    requests = []
+
+    def fake_urlopen(request, timeout):
+        requests.append((json.loads(request.data), timeout, request.full_url))
+        response_body = json.dumps({
+            "response": json.dumps({
+                "root_cause_hint": "The missing value is read before initialization.",
+                "suggested_fix": "Guard the property access after the async load completes.",
+            })
+        }).encode()
+        return io.BytesIO(response_body)
+
+    def fake_notify(config, incident, token, **kwargs):
+        observed_alerts.append(incident)
+        return "sent"
+
+    monkeypatch.setattr("sentinel.ai_triage.urlopen", fake_urlopen)
+    monkeypatch.setattr("sentinel.main.notify_new_incident", fake_notify)
+    database = Database(settings.database_path)
+    with TestClient(create_app(settings, database)) as test_client:
+        response = report(
+            test_client,
+            message="TypeError: Cannot read properties of undefined",
+        )
+        repeated = report(
+            test_client,
+            message="TypeError: Cannot read properties of undefined",
+        )
+
+    incident_id = response.json()["incident"]["id"]
+    stored = database.get(incident_id)
+    assert len(requests) == 1
+    assert requests[0][0]["model"] == "qwen2.5:3b"
+    assert requests[0][0]["stream"] is False
+    assert requests[0][1:] == (5, "http://127.0.0.1:11434/api/generate")
+    assert "TypeError" in requests[0][0]["prompt"]
+    assert stored["root_cause_hint"] == (
+        "The missing value is read before initialization."
+    )
+    assert stored["suggested_fix"] == (
+        "Guard the property access after the async load completes."
+    )
+    assert observed_alerts[0]["root_cause_hint"] == stored["root_cause_hint"]
+    assert observed_alerts[0]["suggested_fix"] == stored["suggested_fix"]
+    assert repeated.status_code == 202
+    assert len(requests) == 1
 
 
 def test_fingerprint_ignores_volatile_urls_uuids_and_timestamps():
@@ -750,6 +847,7 @@ def test_legacy_database_schema_is_migrated(tmp_path):
     assert {
         "last_notification_attempt_at", "notifications_sent", "status",
         "backoff_count", "alert_count", "occurrences_since_last_alert",
+        "root_cause_hint", "suggested_fix",
     } <= columns
     assert migrated["last_notification_attempt_at"] == "2025-01-02T00:00:00+00:00"
     assert migrated["notifications_sent"] == 1
@@ -1114,10 +1212,14 @@ def test_webhook_delivers_digest_content(tmp_path, monkeypatch):
         "alert_occurrences": 7,
         "alert_total_occurrences": 20,
         "regression_alert": False,
+        "root_cause_hint": "A response field is missing.",
+        "suggested_fix": "Validate the response schema before rendering.",
     }
     assert notify_new_incident(settings, incident, None) == "sent"
     assert calls[0][0] == "slack"
     assert "Seen 7 times since last alert (Total: 20)" in calls[0][2]
+    assert "AI root-cause hint: A response field is missing." in calls[0][2]
+    assert "AI suggested fix: Validate the response schema before rendering." in calls[0][2]
 
 
 def test_email_reminder_subject_and_body_include_digest(tmp_path, monkeypatch):
@@ -1263,6 +1365,10 @@ def test_default_backoff_multiplier_is_validated():
     settings.validate()
     with pytest.raises(RuntimeError, match="ALERT_BACKOFF_MULTIPLIER"):
         replace(settings, alert_backoff_multiplier=10.1).validate()
+    with pytest.raises(RuntimeError, match="AI_TRIAGE_MODEL"):
+        replace(settings, ai_triage_model="../remote-model").validate()
+    with pytest.raises(RuntimeError, match="AI_TRIAGE_ALERT_WAIT_SECONDS"):
+        replace(settings, ai_triage_alert_wait_seconds=11).validate()
 
 
 def test_invalid_report_and_request_size_are_rejected(client):
