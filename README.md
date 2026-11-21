@@ -164,6 +164,19 @@ sends a `[REGRESSION]` alert only when it reappears in a newer numeric dotted
 release (for example, `web-1.2.0` to `web-1.2.1`). Unknown or non-version
 release labels do not count as newer. Set status to `open` to resume alerts.
 
+## Embedded triage dashboard
+
+Open `/dashboard` over HTTPS and authenticate with HTTP Basic: use `owner` as
+the username and that tenant's admin API key as the password. The issue feed
+filters by status and environment, shows total and last-24-hour occurrence
+counts, and renders a compact hourly sparkline. Open an incident for its
+formatted stack trace, request metadata, sanitized breadcrumb list, recent
+occurrence timeline, and owner-only acknowledge, resolve, and ignore actions.
+All dashboard data and mutations are restricted to the authenticated tenant.
+Status actions require a short-lived CSRF token and same-origin request checks.
+The dashboard is rendered directly by FastAPI with inline CSS/JavaScript; it
+adds no frontend build or runtime dependency.
+
 ## Inspect and approve
 
 Use the private admin key from a trusted server or operator tool, never in

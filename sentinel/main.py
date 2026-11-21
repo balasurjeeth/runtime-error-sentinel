@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import hashlib
 import html
 import hmac
 import json
@@ -7,6 +9,7 @@ import logging
 import math
 import secrets
 import sqlite3
+import time
 import uuid
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import asynccontextmanager
@@ -16,6 +19,7 @@ from typing import Annotated, Any
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
 from sentinel.analysis import fingerprint, sanitize_url, scrub_sensitive_text, suggest_fix
 from sentinel.ai_triage import OllamaTriageWorker
@@ -123,10 +127,25 @@ def public_incident(incident: dict[str, Any]) -> dict[str, Any]:
     return incident_data
 
 
+def sparkline_svg(values: list[int]) -> str:
+    maximum = max(values, default=0) or 1
+    points = " ".join(
+        f"{index * 100 / max(len(values) - 1, 1):.1f},"
+        f"{22 - (value / maximum) * 20:.1f}"
+        for index, value in enumerate(values)
+    )
+    return (
+        '<svg class="sparkline" viewBox="0 0 100 24" role="img" '
+        f'aria-label="Occurrences per hour for the last 24 hours"><polyline '
+        f'points="{points}" /></svg>'
+    )
+
+
 def create_app(settings: Settings | None = None, database: Database | None = None) -> FastAPI:
     config = settings or Settings.from_env()
     db = database or Database(config.database_path)
     triage_worker = OllamaTriageWorker(db, config.ai_triage_model)
+    dashboard_csrf_secret = secrets.token_bytes(32)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -207,6 +226,118 @@ def create_app(settings: Settings | None = None, database: Database | None = Non
         key: Annotated[str | None, Header(alias="X-Admin-Key")] = None,
     ) -> None:
         require_key(key, config.admin_api_key, "platform admin key")
+
+    def dashboard_auth(
+        credentials: HTTPBasicCredentials | None = Depends(HTTPBasic(auto_error=False)),
+    ) -> dict[str, Any]:
+        user = (
+            db.get_user_by_key(credentials.password, "admin")
+            if credentials and credentials.password
+            else None
+        )
+        if user is None:
+            raise HTTPException(
+                status_code=401,
+                detail="Enter an owner admin key to access the dashboard",
+                headers={"WWW-Authenticate": "Basic"},
+            )
+        return user
+
+    def create_dashboard_csrf_token(user_id: str) -> str:
+        payload = json.dumps(
+            {"user_id": user_id, "expires": int(time.time()) + 900},
+            separators=(",", ":"),
+        ).encode("utf-8")
+        encoded = base64.urlsafe_b64encode(payload).rstrip(b"=").decode("ascii")
+        signature = hmac.new(
+            dashboard_csrf_secret, encoded.encode("ascii"), hashlib.sha256
+        ).hexdigest()
+        return f"{encoded}.{signature}"
+
+    def dashboard_csrf_is_valid(user_id: str, token: str | None) -> bool:
+        if not token or "." not in token:
+            return False
+        encoded, signature = token.rsplit(".", 1)
+        expected = hmac.new(
+            dashboard_csrf_secret, encoded.encode("ascii"), hashlib.sha256
+        ).hexdigest()
+        if not hmac.compare_digest(signature, expected):
+            return False
+        try:
+            payload = json.loads(
+                base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
+            )
+            return (
+                payload["user_id"] == user_id
+                and int(payload["expires"]) >= int(time.time())
+            )
+        except (ValueError, KeyError, TypeError):
+            return False
+
+    def dashboard_html(content: str) -> HTMLResponse:
+        nonce = secrets.token_urlsafe(18)
+        content = content.replace("<script>", f'<script nonce="{nonce}">')
+        return HTMLResponse(
+            content,
+            headers={
+                "Cache-Control": "no-store",
+                "Referrer-Policy": "no-referrer",
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": (
+                    "default-src 'none'; style-src 'unsafe-inline'; "
+                    f"script-src 'nonce-{nonce}'; form-action 'self'; "
+                    "base-uri 'none'; frame-ancestors 'none'"
+                ),
+            },
+        )
+
+    def dashboard_page(title: str, user: dict[str, Any], content: str) -> str:
+        safe_title = html.escape(title)
+        safe_name = html.escape(user["display_name"])
+        csrf = html.escape(create_dashboard_csrf_token(user["id"]), quote=True)
+        return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="csrf-token" content="{csrf}">
+<title>{safe_title} - Runtime Error Sentinel</title>
+<style>
+:root{{color-scheme:light dark;font:16px/1.5 system-ui,sans-serif;--accent:#5b8def}}
+body{{max-width:1100px;margin:2rem auto;padding:0 1rem}}
+a{{color:var(--accent)}}header,.toolbar,.incident-head,.actions{{display:flex;gap:1rem;align-items:center;justify-content:space-between;flex-wrap:wrap}}
+.card{{border:1px solid #8886;border-radius:12px;padding:1rem;margin:1rem 0}}
+.muted{{opacity:.72}}.badge{{border:1px solid #8888;border-radius:1rem;padding:.1rem .6rem}}
+.sparkline{{width:120px;height:30px;overflow:visible}}.sparkline polyline{{fill:none;stroke:var(--accent);stroke-width:2}}
+pre{{overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;background:#8881;padding:1rem;border-radius:8px}}
+button,select{{font:inherit;padding:.45rem .7rem;border-radius:6px}}button{{cursor:pointer}}
+.breadcrumbs li{{margin:.4rem 0}}.error{{color:#e66}}
+</style></head><body>
+<header><div><h1>{safe_title}</h1><p class="muted">Signed in as {safe_name} · <a href="/dashboard">Issue feed</a></p></div></header>
+{content}
+<script>
+document.querySelectorAll("[data-status]").forEach(function(button){{
+  button.addEventListener("click", async function(){{
+    button.disabled = true;
+    try {{
+      var response = await fetch("/dashboard/incidents/" +
+        encodeURIComponent(button.dataset.incidentId) + "/status", {{
+          method: "POST",
+          headers: {{
+            "Content-Type": "application/json",
+            "X-Dashboard-Action": "1",
+            "X-CSRF-Token": document.querySelector('meta[name="csrf-token"]').content
+          }},
+          body: JSON.stringify({{status: button.dataset.status}})
+        }});
+      if (!response.ok) throw new Error("Status update failed (" + response.status + ")");
+      location.reload();
+    }} catch (error) {{
+      var message = document.getElementById("action-error");
+      if (message) message.textContent = error.message;
+      button.disabled = false;
+    }}
+  }});
+}});
+</script></body></html>"""
 
     def validate_ingest_origin(request: Request) -> None:
         origin = request.headers.get("origin")
@@ -328,6 +459,148 @@ def create_app(settings: Settings | None = None, database: Database | None = Non
     @app.get("/healthz")
     def health() -> dict[str, str]:
         return {"status": "ok"}
+
+    @app.get("/dashboard", response_class=HTMLResponse)
+    def dashboard_feed(
+        request: Request,
+        status: Annotated[str | None, Query()] = None,
+        environment: Annotated[str | None, Query()] = None,
+        user: dict[str, Any] = Depends(dashboard_auth),
+    ) -> HTMLResponse:
+        allowed_statuses = {"open", "regressed", "resolved", "acknowledged", "ignored"}
+        if status and status not in allowed_statuses:
+            raise HTTPException(status_code=400, detail="Unsupported incident status filter")
+        incidents, environments = db.dashboard_incidents(
+            user["id"], status=status, environment=environment
+        )
+        options = ['<option value="">All statuses</option>']
+        for value in ("open", "regressed", "resolved", "acknowledged", "ignored"):
+            selected = " selected" if status == value else ""
+            options.append(
+                f'<option value="{value}"{selected}>{html.escape(value.title())}</option>'
+            )
+        environment_options = ['<option value="">All environments</option>']
+        for value in environments:
+            selected = " selected" if environment == value else ""
+            environment_options.append(
+                f'<option value="{html.escape(value, quote=True)}"{selected}>'
+                f'{html.escape(value)}</option>'
+            )
+        cards = []
+        for incident in incidents:
+            incident_id = html.escape(incident["id"], quote=True)
+            kind = html.escape(incident["kind"])
+            message = html.escape(incident["message"])
+            incident_status = html.escape(incident["status"])
+            env = html.escape(incident.get("environment") or "unspecified")
+            cards.append(
+                f"""<article class="card"><div class="incident-head">
+<div><a href="/dashboard/incidents/{incident_id}"><strong>{kind}</strong>: {message}</a>
+<p class="muted">{env} · <span class="badge">{incident_status}</span></p></div>
+{sparkline_svg(incident["sparkline"])}</div>
+<p>{incident["occurrences"]} total · {incident["occurrences_24h"]} in 24h ·
+last seen <time>{html.escape(incident["last_seen"])}</time></p></article>"""
+            )
+        if not cards:
+            cards.append('<p class="card muted">No incidents match these filters.</p>')
+        content = f"""<form class="toolbar card" method="get" action="/dashboard">
+<label>Status <select name="status">{"".join(options)}</select></label>
+<label>Environment <select name="environment">{"".join(environment_options)}</select></label>
+<button type="submit">Filter</button></form>
+{"".join(cards)}"""
+        return dashboard_html(dashboard_page("Issue feed", user, content))
+
+    @app.get("/dashboard/incidents/{incident_id}", response_class=HTMLResponse)
+    def dashboard_incident_detail(
+        incident_id: str,
+        user: dict[str, Any] = Depends(dashboard_auth),
+    ) -> HTMLResponse:
+        result = db.dashboard_detail(incident_id, user["id"])
+        if result is None:
+            raise HTTPException(status_code=404, detail="Incident not found")
+        incident, occurrences = result
+        safe_id = html.escape(incident["id"], quote=True)
+        safe_kind = html.escape(incident["kind"])
+        safe_message = html.escape(incident["message"])
+        metadata = [
+            ("Status", incident["status"]),
+            ("Environment", incident.get("environment") or "unspecified"),
+            ("Release", incident.get("release") or "unspecified"),
+            ("Page", incident.get("url") or "unspecified"),
+            ("First seen", incident["first_seen"]),
+            ("Last seen", incident["last_seen"]),
+            ("Occurrences", str(incident["occurrences"])),
+            ("AI root-cause hint", incident.get("root_cause_hint") or "Not available"),
+            ("AI suggested fix", incident.get("suggested_fix") or incident["proposal"]),
+        ]
+        metadata_html = "".join(
+            f"<p><strong>{html.escape(label)}:</strong> {html.escape(str(value))}</p>"
+            for label, value in metadata
+        )
+        try:
+            breadcrumbs = json.loads(incident.get("breadcrumbs") or "[]")
+        except json.JSONDecodeError:
+            breadcrumbs = []
+        breadcrumb_html = "".join(
+            "<li><strong>" + html.escape(str(item.get("type", "event"))) + "</strong> "
+            + html.escape(str(item.get("message") or item.get("method") or ""))
+            + (
+                " · " + html.escape(str(item["url"]))
+                if item.get("url") else ""
+            )
+            + (
+                " · HTTP " + html.escape(str(item["status"]))
+                if item.get("status") is not None else ""
+            )
+            + "</li>"
+            for item in breadcrumbs
+            if isinstance(item, dict)
+        )
+        occurrence_html = "".join(
+            f"<li><time>{html.escape(value)}</time></li>" for value in occurrences
+        ) or "<li>No occurrence history available.</li>"
+        buttons = ""
+        if incident["status"] not in {"resolved", "ignored"}:
+            buttons = f"""<div class="actions">
+<button data-incident-id="{safe_id}" data-status="acknowledged">Acknowledge</button>
+<button data-incident-id="{safe_id}" data-status="resolved">Resolve</button>
+<button data-incident-id="{safe_id}" data-status="ignored">Ignore</button>
+</div>"""
+        content = f"""<p><a href="/dashboard">← Back to issue feed</a></p>
+<article class="card"><h2>{safe_kind}: {safe_message}</h2>
+{metadata_html}<p id="action-error" class="error" role="status"></p>{buttons}</article>
+<section class="card"><h2>Stack trace</h2><pre>{html.escape(incident.get("stack") or "No stack trace supplied.")}</pre></section>
+<section class="card"><h2>Recent breadcrumbs</h2>
+<ol class="breadcrumbs">{breadcrumb_html or "<li>No breadcrumbs supplied.</li>"}</ol></section>
+<section class="card"><h2>Occurrence timeline (latest 100)</h2>
+<ol>{occurrence_html}</ol></section>"""
+        return dashboard_html(dashboard_page("Incident detail", user, content))
+
+    @app.post("/dashboard/incidents/{incident_id}/status")
+    def dashboard_update_incident_status(
+        incident_id: str,
+        update: IncidentStatusUpdate,
+        request: Request,
+        csrf_token: Annotated[str | None, Header(alias="X-CSRF-Token")] = None,
+        action_header: Annotated[str | None, Header(alias="X-Dashboard-Action")] = None,
+        user: dict[str, Any] = Depends(dashboard_auth),
+    ) -> dict[str, str]:
+        expected_origin = (
+            config.public_base_url
+            or str(request.base_url).rstrip("/")
+        )
+        origin = request.headers.get("origin")
+        fetch_site = request.headers.get("sec-fetch-site")
+        if (
+            action_header != "1"
+            or not dashboard_csrf_is_valid(user["id"], csrf_token)
+            or origin != expected_origin
+            or (fetch_site and fetch_site != "same-origin")
+        ):
+            raise HTTPException(status_code=403, detail="Invalid dashboard action")
+        if not db.update_status(incident_id, user["id"], update.status):
+            raise HTTPException(status_code=404, detail="Incident not found")
+        return {"incident_id": incident_id, "status": update.status}
 
     @app.post("/v1/errors", status_code=202)
     def report_error(
