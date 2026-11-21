@@ -32,6 +32,8 @@ class Settings:
     velocity_alert_threshold: int
     velocity_alert_window_seconds: int
     retention_days: int
+    ai_triage_model: str | None
+    ai_triage_alert_wait_seconds: float
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -67,6 +69,8 @@ class Settings:
             velocity_alert_threshold=int(os.getenv("VELOCITY_ALERT_THRESHOLD", "50")),
             velocity_alert_window_seconds=int(os.getenv("VELOCITY_ALERT_WINDOW_SECONDS", "60")),
             retention_days=int(os.getenv("RETENTION_DAYS", "30")),
+            ai_triage_model=optional("AI_TRIAGE_MODEL"),
+            ai_triage_alert_wait_seconds=float(os.getenv("AI_TRIAGE_ALERT_WAIT_SECONDS", "2")),
         )
 
     def validate(self) -> None:
@@ -90,6 +94,13 @@ class Settings:
             raise RuntimeError("VELOCITY_ALERT_WINDOW_SECONDS must be between 1 and 3600")
         if not 1 <= self.retention_days <= 3650:
             raise RuntimeError("RETENTION_DAYS must be between 1 and 3650")
+        if self.ai_triage_model and (
+            len(self.ai_triage_model) > 200
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]*", self.ai_triage_model)
+        ):
+            raise RuntimeError("AI_TRIAGE_MODEL contains unsupported characters")
+        if not 0 <= self.ai_triage_alert_wait_seconds <= 10:
+            raise RuntimeError("AI_TRIAGE_ALERT_WAIT_SECONDS must be between 0 and 10")
         if bool(self.telegram_bot_token) != bool(self.telegram_chat_id):
             raise RuntimeError("TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID must be configured together")
         if self.telegram_bot_token and not _TELEGRAM_TOKEN.fullmatch(self.telegram_bot_token):

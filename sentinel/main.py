@@ -8,6 +8,7 @@ import math
 import secrets
 import sqlite3
 import uuid
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from typing import Annotated, Any
@@ -17,6 +18,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from sentinel.analysis import fingerprint, sanitize_url, scrub_sensitive_text, suggest_fix
+from sentinel.ai_triage import OllamaTriageWorker
 from sentinel.config import Settings
 from sentinel.database import Database
 from sentinel.models import (
@@ -114,6 +116,7 @@ def public_incident(incident: dict[str, Any]) -> dict[str, Any]:
             "approval_status", "notification_status", "notifications_sent",
             "status", "occurrences_since_last_alert", "last_alert_occurrences",
             "backoff_count", "alert_count", "is_regression",
+            "root_cause_hint", "suggested_fix",
         )
     }
     incident_data["breadcrumbs"] = json.loads(incident.get("breadcrumbs") or "[]")
@@ -123,6 +126,7 @@ def public_incident(incident: dict[str, Any]) -> dict[str, Any]:
 def create_app(settings: Settings | None = None, database: Database | None = None) -> FastAPI:
     config = settings or Settings.from_env()
     db = database or Database(config.database_path)
+    triage_worker = OllamaTriageWorker(db, config.ai_triage_model)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -142,7 +146,10 @@ def create_app(settings: Settings | None = None, database: Database | None = Non
             generic_webhook_url=config.generic_webhook_url,
         )
         db.prune(config.retention_days)
-        yield
+        try:
+            yield
+        finally:
+            triage_worker.shutdown()
 
     app = FastAPI(
         title="Runtime Error Sentinel",
@@ -233,7 +240,7 @@ def create_app(settings: Settings | None = None, database: Database | None = Non
             kind, message, stack, tenant_id=user["id"]
         )
         retry_after = app.state.ingest_rate_limiter.consume(
-            [(f"fingerprint:{user['id']}:{incident_fingerprint}", 20, 1 / 3)]
+            [(f"fingerprint:{user['id']}:{incident_fingerprint}", 100, 1 / 3)]
         )
         if retry_after is not None:
             raise HTTPException(
@@ -267,6 +274,16 @@ def create_app(settings: Settings | None = None, database: Database | None = Non
             velocity_alert_threshold=config.velocity_alert_threshold,
             velocity_alert_window_seconds=config.velocity_alert_window_seconds,
         )
+        triage_future = triage_worker.submit(incident) if is_new else None
+        if triage_future is not None and should_notify:
+            try:
+                triage_future.result(timeout=config.ai_triage_alert_wait_seconds)
+            except FutureTimeoutError:
+                pass
+            persisted_incident = db.get(incident["id"])
+            if persisted_incident is not None:
+                for field in ("root_cause_hint", "suggested_fix"):
+                    incident[field] = persisted_incident[field]
         if should_notify:
             user_settings = replace(
                 config,

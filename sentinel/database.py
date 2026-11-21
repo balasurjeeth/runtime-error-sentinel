@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import json
 import secrets
 import sqlite3
 from datetime import datetime, timedelta, timezone
@@ -177,7 +176,9 @@ class Database:
                     is_regression INTEGER NOT NULL DEFAULT 0,
                     alert_count INTEGER NOT NULL DEFAULT 0,
                     last_velocity_alert_at TEXT,
-                    breadcrumbs TEXT NOT NULL DEFAULT '[]'
+                    breadcrumbs TEXT NOT NULL DEFAULT '[]',
+                    root_cause_hint TEXT,
+                    suggested_fix TEXT
                 )
                 """
             )
@@ -219,6 +220,8 @@ class Database:
                 ("alert_count", "INTEGER NOT NULL DEFAULT 0"),
                 ("last_velocity_alert_at", "TEXT"),
                 ("breadcrumbs", "TEXT NOT NULL DEFAULT '[]'"),
+                ("root_cause_hint", "TEXT"),
+                ("suggested_fix", "TEXT"),
             ):
                 if name not in columns:
                     connection.execute(f"ALTER TABLE incidents ADD COLUMN {name} {declaration}")
@@ -330,7 +333,7 @@ class Database:
                 (cutoff, cutoff),
             ).rowcount
             deleted_incidents = connection.execute(
-                f"DELETE FROM incidents WHERE status = 'resolved' AND last_seen < ?",
+                "DELETE FROM incidents WHERE status = 'resolved' AND last_seen < ?",
                 (cutoff,),
             ).rowcount
             connection.commit()
@@ -740,6 +743,23 @@ class Database:
                     (incident_id, user_id),
                 ).fetchone()
             return dict(row) if row else None
+
+    def update_ai_triage(
+        self,
+        incident_id: str,
+        root_cause_hint: str,
+        suggested_fix: str,
+    ) -> bool:
+        with self.connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE incidents
+                SET root_cause_hint = ?, suggested_fix = ?
+                WHERE id = ?
+                """,
+                (root_cause_hint[:500], suggested_fix[:500], incident_id),
+            )
+            return cursor.rowcount == 1
 
     def list(self, user_id: str, limit: int) -> list[dict[str, Any]]:
         with self.connect() as connection:
