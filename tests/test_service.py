@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import re
 import socket
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -452,6 +453,97 @@ def test_admin_approval_is_explicit_and_single_use(client):
         headers={"X-Admin-Key": "admin-test-key-for-unit-tests-only-32"},
         json={"decision": "reject"},
     ).status_code == 404
+
+
+def test_dashboard_requires_owner_admin_key_and_filters_incidents(client):
+    response = client.post(
+        "/v1/errors",
+        headers={
+            "X-Sentinel-Key": "ingest-test-key-for-unit-tests-only-32",
+            "Origin": "https://app.example.test",
+        },
+        json={
+            "kind": "browser.error",
+            "message": "production crash",
+            "environment": "production",
+            "stack": "at render (app.js:1:2)",
+            "breadcrumbs": [{"type": "click", "message": "button"}],
+        },
+    )
+    incident_id = response.json()["incident"]["id"]
+    unauthorized = client.get("/dashboard")
+    assert unauthorized.status_code == 401, unauthorized.text
+
+    dashboard = client.get(
+        "/dashboard?status=open&environment=production",
+        auth=("owner", "admin-test-key-for-unit-tests-only-32"),
+    )
+    assert dashboard.status_code == 200
+    assert f"/dashboard/incidents/{incident_id}" in dashboard.text
+    assert "Occurrences per hour for the last 24 hours" in dashboard.text
+    assert "production crash" in dashboard.text
+    incidents, _ = client.app.state.database.dashboard_incidents(
+        "default", status="open", environment="production"
+    )
+    assert incidents[0]["occurrences_24h"] == 1
+    assert sum(incidents[0]["sparkline"]) == 1
+    assert client.get(
+        "/dashboard?status=open&environment=development",
+        auth=("owner", "admin-test-key-for-unit-tests-only-32"),
+    ).text.find(incident_id) == -1
+    assert client.get(
+        "/dashboard?status=invalid",
+        auth=("owner", "admin-test-key-for-unit-tests-only-32"),
+    ).status_code == 400
+
+
+def test_dashboard_detail_escapes_payload_and_status_action_is_csrf_protected(client):
+    response = client.post(
+        "/v1/errors",
+        headers={
+            "X-Sentinel-Key": "ingest-test-key-for-unit-tests-only-32",
+            "Origin": "https://app.example.test",
+        },
+        json={
+            "kind": "browser.error",
+            "message": "<script>alert(1)</script>",
+            "stack": "<img src=x onerror=alert(1)>",
+            "breadcrumbs": [{"type": "console.warn", "message": "<svg onload=alert(1)>"}],
+        },
+    )
+    incident_id = response.json()["incident"]["id"]
+    auth = ("owner", "admin-test-key-for-unit-tests-only-32")
+    detail = client.get(f"/dashboard/incidents/{incident_id}", auth=auth)
+    assert detail.status_code == 200
+    csp = detail.headers["content-security-policy"]
+    assert "script-src 'nonce-" in csp
+    assert "script-src 'unsafe-inline'" not in csp
+    assert re.search(r'<script nonce="[^"]+">', detail.text)
+    assert "<script>alert(1)</script>" not in detail.text
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in detail.text
+    assert "&lt;img src=x onerror=alert(1)&gt;" in detail.text
+    csrf_token = re.search(
+        r'<meta name="csrf-token" content="([^"]+)"', detail.text
+    ).group(1)
+    path = f"/dashboard/incidents/{incident_id}/status"
+    assert client.post(
+        path,
+        auth=auth,
+        json={"status": "resolved"},
+    ).status_code == 403
+    updated = client.post(
+        path,
+        auth=auth,
+        headers={
+            "Origin": "http://testserver",
+            "Sec-Fetch-Site": "same-origin",
+            "X-Dashboard-Action": "1",
+            "X-CSRF-Token": csrf_token,
+        },
+        json={"status": "acknowledged"},
+    )
+    assert updated.status_code == 200
+    assert updated.json()["status"] == "acknowledged"
 
 
 def test_email_link_is_read_only_and_owner_key_is_required_to_approve(client):
@@ -949,6 +1041,18 @@ def test_tenants_have_isolated_incidents_and_credentials(tmp_path, monkeypatch):
             headers={"X-Admin-Key": account["admin_api_key"]},
             json={"status": "resolved"},
         ).status_code == 404
+        primary_dashboard = test_client.get(
+            "/dashboard",
+            auth=("owner", settings.admin_api_key),
+        )
+        secondary_dashboard = test_client.get(
+            "/dashboard",
+            auth=("owner", account["admin_api_key"]),
+        )
+        assert primary_incident["id"] in primary_dashboard.text
+        assert second_incident["id"] not in primary_dashboard.text
+        assert second_incident["id"] in secondary_dashboard.text
+        assert primary_incident["id"] not in secondary_dashboard.text
 
         users = test_client.get(
             "/v1/users",

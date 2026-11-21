@@ -769,6 +769,101 @@ class Database:
             ).fetchall()
             return [dict(row) for row in rows]
 
+    def dashboard_incidents(
+        self,
+        user_id: str,
+        *,
+        status: str | None,
+        environment: str | None,
+        limit: int = 200,
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        now = self.now_fn()
+        cutoff = timestamp(now - timedelta(hours=24, seconds=1))
+        with self.connect() as connection:
+            conditions = ["user_id = ?"]
+            values: list[Any] = [user_id]
+            if status:
+                conditions.append("status = ?")
+                values.append(status)
+            if environment:
+                conditions.append("environment = ?")
+                values.append(environment)
+            rows = connection.execute(
+                f"""
+                SELECT * FROM incidents
+                WHERE {" AND ".join(conditions)}
+                ORDER BY last_seen DESC LIMIT ?
+                """,
+                (*values, limit),
+            ).fetchall()
+            environments = [
+                row["environment"]
+                for row in connection.execute(
+                    """
+                    SELECT DISTINCT environment FROM incidents
+                    WHERE user_id = ? AND environment IS NOT NULL AND environment != ''
+                    ORDER BY environment
+                    """,
+                    (user_id,),
+                ).fetchall()
+            ]
+            incidents = [dict(row) for row in rows]
+            incident_ids = [incident["id"] for incident in incidents]
+            if incident_ids:
+                placeholders = ",".join("?" for _ in incident_ids)
+                occurrence_rows = connection.execute(
+                    f"""
+                    SELECT occurrence.incident_id,
+                           23 - CAST((julianday(?) - julianday(occurrence.occurred_at)) * 24
+                               AS INTEGER) AS hour_index,
+                           COUNT(*) AS count
+                    FROM incident_occurrences AS occurrence
+                    WHERE occurrence.incident_id IN ({placeholders})
+                      AND occurrence.occurred_at >= ?
+                    GROUP BY occurrence.incident_id, hour_index
+                    """,
+                    (timestamp(now), *incident_ids, cutoff),
+                ).fetchall()
+            else:
+                occurrence_rows = []
+
+        series: dict[str, list[int]] = {
+            incident["id"]: [0] * 24 for incident in incidents
+        }
+        for occurrence in occurrence_rows:
+            incident_series = series.get(occurrence["incident_id"])
+            if incident_series is None:
+                continue
+            hour_index = occurrence["hour_index"]
+            if 0 <= hour_index < 24:
+                incident_series[hour_index] = occurrence["count"]
+        for incident in incidents:
+            incident["sparkline"] = series[incident["id"]]
+            incident["occurrences_24h"] = sum(incident["sparkline"])
+        return incidents, environments
+
+    def dashboard_detail(
+        self,
+        incident_id: str,
+        user_id: str,
+    ) -> tuple[dict[str, Any], list[str]] | None:
+        with self.connect() as connection:
+            incident = connection.execute(
+                "SELECT * FROM incidents WHERE id = ? AND user_id = ?",
+                (incident_id, user_id),
+            ).fetchone()
+            if incident is None:
+                return None
+            occurrences = connection.execute(
+                """
+                SELECT occurred_at FROM incident_occurrences
+                WHERE incident_id = ?
+                ORDER BY occurred_at DESC LIMIT 100
+                """,
+                (incident_id,),
+            ).fetchall()
+        return dict(incident), [row["occurred_at"] for row in occurrences]
+
     def check_token(self, incident_id: str, token: str) -> str:
         # Approval-link tokens authorize read-only details; decisions require the owner's admin key.
         digest = hashlib.sha256(token.encode()).hexdigest()
