@@ -79,6 +79,7 @@ def report(
     client,
     message="TypeError: Cannot read properties of undefined",
     release=None,
+    stack="at render (https://app.test/app.js:1:2)",
 ):
     return client.post(
         "/v1/errors",
@@ -89,7 +90,7 @@ def report(
         json={
             "kind": "browser.error",
             "message": message,
-            "stack": "at render (https://app.test/app.js:1:2)",
+            "stack": stack,
             "url": "https://app.test/items?session=private#details",
             "release": release,
         },
@@ -132,6 +133,117 @@ def test_ingestion_requires_project_token_and_allowlisted_origin(client):
         },
         json=payload,
     ).status_code == 403
+
+
+def test_source_map_upload_resolves_stack_before_fingerprinting(client):
+    source_map = {
+        "version": 3,
+        "file": "bundle.min.js",
+        "sources": ["src/components/Checkout.jsx"],
+        "names": ["Checkout.render"],
+        "mappings": "AAAAA",
+    }
+    upload_path = "/api/releases/web-1.2.0/sourcemaps"
+    assert client.post(
+        upload_path,
+        json=source_map,
+    ).status_code == 401
+    upload = client.post(
+        upload_path,
+        headers={"X-Admin-Key": "admin-test-key-for-unit-tests-only-32"},
+        json=source_map,
+    )
+    assert upload.status_code == 201, upload.text
+    assert upload.json() == {
+        "release": "web-1.2.0",
+        "file": "bundle.min.js",
+        "uploaded": True,
+    }
+
+    first = report(
+        client,
+        release="web-1.2.0",
+        stack="TypeError: failed\n    at minified (https://app.test/assets/bundle.min.js:1:1)",
+    ).json()["incident"]
+    repeated = report(
+        client,
+        release="web-1.2.0",
+        stack="TypeError: failed\n    at minified (bundle.min.js:1:7)",
+    ).json()["incident"]
+    assert first["id"] == repeated["id"]
+    assert repeated["occurrences"] == 2
+    assert "Checkout.render (src/components/Checkout.jsx:1:1)" in repeated["stack"]
+    assert repeated["first_seen_release"] == "web-1.2.0"
+    assert repeated["last_seen_release"] == "web-1.2.0"
+
+
+def test_source_map_upload_rejects_invalid_map_and_unsafe_filename(client):
+    headers = {"X-Admin-Key": "admin-test-key-for-unit-tests-only-32"}
+    assert client.post(
+        "/api/releases/v1.0/sourcemaps",
+        headers=headers,
+        json={"version": 2, "file": "bundle.js", "sources": [], "mappings": ""},
+    ).status_code == 422
+    assert client.post(
+        "/api/releases/v1.0/sourcemaps?file=..%2Fprivate.js",
+        headers=headers,
+        json={"version": 3, "file": "bundle.js", "sources": [], "mappings": ""},
+    ).status_code == 422
+
+
+def test_source_maps_are_isolated_between_tenants(client):
+    source_map = {
+        "version": 3,
+        "file": "bundle.min.js",
+        "sources": ["private/owner-source.js"],
+        "names": ["Owner.render"],
+        "mappings": "AAAAA",
+    }
+    assert client.post(
+        "/api/releases/v1.0/sourcemaps",
+        headers={"X-Admin-Key": "admin-test-key-for-unit-tests-only-32"},
+        json=source_map,
+    ).status_code == 201
+    tenant = client.app.state.database.create_user(
+        display_name="Another owner",
+        email=None,
+        alert_repeat_interval_seconds=0,
+        alert_backoff_multiplier=2.0,
+        slack_webhook_url=None,
+        discord_webhook_url=None,
+    )
+    response = client.post(
+        "/v1/errors",
+        headers={
+            "X-Sentinel-Key": tenant["ingest_api_key"],
+            "Origin": "https://app.example.test",
+        },
+        json={
+            "kind": "browser.error",
+            "message": "tenant-owned failure",
+            "stack": "at minified (bundle.min.js:1:1)",
+            "release": "v1.0",
+        },
+    )
+    assert response.status_code == 202
+    assert "private/owner-source.js" not in response.json()["incident"]["stack"]
+
+
+def test_source_map_upload_has_its_own_bounded_body_limit(client):
+    source_map = {
+        "version": 3,
+        "file": "large.js",
+        "sources": ["source.js"],
+        "sourcesContent": ["x" * (70 * 1024)],
+        "names": [],
+        "mappings": "",
+    }
+    response = client.post(
+        "/api/releases/v1.0/sourcemaps",
+        headers={"X-Admin-Key": "admin-test-key-for-unit-tests-only-32"},
+        json=source_map,
+    )
+    assert response.status_code == 201, response.text
 
 
 def test_sensitive_diagnostic_values_are_scrubbed_before_storage(client):
@@ -1209,6 +1321,8 @@ def test_resolved_incident_reopens_as_regression_and_resets_backoff(tmp_path, mo
         ).json()["status"] == "resolved"
         regression = report(test_client, release="web-1.0.1").json()["incident"]
         assert regression["status"] == "regressed"
+        assert regression["first_seen_release"] == "web-1.0.0"
+        assert regression["last_seen_release"] == "web-1.0.1"
         assert regression["notifications_sent"] == 2
         assert regression["backoff_count"] == 1
         assert alerts == [False, True]
@@ -1284,6 +1398,8 @@ def test_release_tracking_ignores_out_of_order_older_release(tmp_path):
             headers={"X-Admin-Key": settings.admin_api_key},
         ).json()
         assert incident["incident"]["release"] == "web-1.0.2"
+        assert incident["incident"]["first_seen_release"] == "web-1.0.2"
+        assert incident["incident"]["last_seen_release"] == "web-1.0.1"
 
         assert test_client.post(
             f"/v1/errors/{incident_id}/status",

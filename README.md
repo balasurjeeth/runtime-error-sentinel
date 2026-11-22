@@ -97,6 +97,41 @@ per-tenant fingerprint bucket (20-request burst, refilling at one request per
 three seconds). Rate-limited requests receive `429` and a `Retry-After` header.
 Buckets are process-local; multi-worker deployments should enforce shared rate
 limits at the gateway as well.
+
+## Production source maps
+
+Upload each release's JavaScript source maps before sending browser events. Use
+the tenant owner's admin key (not the browser ingest key); the source map JSON
+can identify its bundle with the standard `file` field, or with the `file`
+query parameter:
+
+```sh
+curl -X POST \
+  "https://your-sentinel.example.com/api/releases/web-2026.11.09/sourcemaps?file=assets/app.min.js" \
+  -H "X-Admin-Key: $SENTINEL_ADMIN_KEY" \
+  -H "Content-Type: application/json" \
+  --data-binary "@dist/assets/app.min.js.map"
+```
+
+Uploads are scoped to the authenticated tenant and exact release, replace an
+existing map for the same bundle, and are limited to 5 MiB. Absolute paths,
+URLs, and path traversal in bundle names are rejected. At ingestion, stack
+frames matching the uploaded bundle are symbolicated before fingerprinting,
+triage, persistence, and notification; the original source location and mapped
+function name appear in the incident stack. Unmatched frames remain unchanged.
+Source map contents, including optional `sourcesContent`, are stored in the
+service database, so protect its persistent disk and upload only trusted
+artifacts.
+
+Include `release` and `environment` in reporter configuration or event payloads
+to group source maps correctly and filter incidents by deployment environment.
+Both fields remain optional for existing integrations, but source-map
+resolution requires a matching release. Incidents track first-seen and
+last-seen release labels; semantic-version releases can trigger an immediate
+`[REGRESSION]` alert when a resolved issue returns in a newer version.
+Opaque commit SHAs are retained as metadata but cannot be ordered for
+regression detection without repository/deployment history.
+
 By default, SMTP or the configured webhooks send alerts for new incidents. Repeat reports are
 throttled with exponential backoff and stable per-incident jitter. Set
 `ALERT_REPEAT_INTERVAL_SECONDS` to at least 60 to enable cadence reminders.
