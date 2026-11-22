@@ -35,9 +35,15 @@ from sentinel.models import (
 )
 from sentinel.notifications import notify_new_incident
 from sentinel.ratelimit import TokenBucketRateLimiter
+from sentinel.sourcemaps import (
+    normalize_generated_file,
+    resolve_stack,
+    validate_source_map,
+)
 
 logger = logging.getLogger("sentinel")
 MAX_REQUEST_BYTES = 64 * 1024
+MAX_SOURCEMAP_BYTES = 5 * 1024 * 1024
 
 
 class RequestSizeLimitMiddleware:
@@ -56,7 +62,13 @@ class RequestSizeLimitMiddleware:
             if message["type"] == "http.disconnect":
                 return
             body.extend(message.get("body", b""))
-            if len(body) > self.max_bytes:
+            is_source_map = (
+                scope["method"] == "POST"
+                and scope["path"].startswith("/api/releases/")
+                and scope["path"].endswith("/sourcemaps")
+            )
+            max_bytes = MAX_SOURCEMAP_BYTES if is_source_map else self.max_bytes
+            if len(body) > max_bytes:
                 response = JSONResponse({"detail": "Request body too large"}, status_code=413)
                 await response(scope, receive, send)
                 return
@@ -116,6 +128,7 @@ def public_incident(incident: dict[str, Any]) -> dict[str, Any]:
         for key, value in incident.items()
         if key in (
             "id", "kind", "message", "stack", "url", "environment", "release",
+            "first_seen_release", "last_seen_release",
             "proposal", "first_seen", "last_seen", "occurrences",
             "approval_status", "notification_status", "notifications_sent",
             "status", "occurrences_since_last_alert", "last_alert_occurrences",
@@ -354,6 +367,13 @@ document.querySelectorAll("[data-status]").forEach(function(button){{
         clean_url = scrub_sensitive_text(sanitize_url(report.url))
         environment = scrub_sensitive_text(report.environment)
         release = scrub_sensitive_text(report.release)
+        if release:
+            stored_maps = db.source_maps_for_release(user["id"], release)
+            source_maps = {
+                generated_file: validate_source_map(json.loads(content))
+                for generated_file, content in stored_maps.items()
+            }
+            stack = resolve_stack(stack, source_maps)
         breadcrumbs = []
         for breadcrumb in report.breadcrumbs:
             clean_breadcrumb = {
@@ -526,6 +546,8 @@ last seen <time>{html.escape(incident["last_seen"])}</time></p></article>"""
             ("Status", incident["status"]),
             ("Environment", incident.get("environment") or "unspecified"),
             ("Release", incident.get("release") or "unspecified"),
+            ("First seen release", incident.get("first_seen_release") or "unspecified"),
+            ("Last seen release", incident.get("last_seen_release") or "unspecified"),
             ("Page", incident.get("url") or "unspecified"),
             ("First seen", incident["first_seen"]),
             ("Last seen", incident["last_seen"]),
@@ -624,6 +646,35 @@ last seen <time>{html.escape(incident["last_seen"])}</time></p></article>"""
             report.model_dump(exclude={"project_token"})
         )
         return ingest_report(normalized_report, user)
+
+    @app.post("/api/releases/{release}/sourcemaps", status_code=201)
+    async def upload_source_map(
+        release: str,
+        request: Request,
+        file: Annotated[str | None, Query(max_length=2048)] = None,
+        user: dict[str, Any] = Depends(admin_auth),
+    ) -> dict[str, Any]:
+        release = release.strip()
+        if not release or len(release) > 120 or any(ord(char) < 32 for char in release):
+            raise HTTPException(status_code=400, detail="Invalid release identifier")
+        if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+            raise HTTPException(status_code=415, detail="Source maps must be uploaded as application/json")
+        try:
+            source_map = validate_source_map(json.loads(await request.body()))
+            generated_file = normalize_generated_file(file or source_map.get("file", ""))
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        db.save_source_map(
+            user_id=user["id"],
+            release=release,
+            generated_file=generated_file,
+            content=json.dumps(source_map, separators=(",", ":")),
+        )
+        return {
+            "release": release,
+            "file": generated_file,
+            "uploaded": True,
+        }
 
     @app.get("/v1/errors")
     def list_errors(

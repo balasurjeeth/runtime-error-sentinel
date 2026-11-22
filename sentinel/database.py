@@ -159,6 +159,8 @@ class Database:
                     url TEXT,
                     environment TEXT,
                     release TEXT,
+                    first_seen_release TEXT,
+                    last_seen_release TEXT,
                     proposal TEXT NOT NULL,
                     first_seen TEXT NOT NULL,
                     last_seen TEXT NOT NULL,
@@ -213,6 +215,8 @@ class Database:
                 )
             for name, declaration in (
                 ("status", "TEXT NOT NULL DEFAULT 'open'"),
+                ("first_seen_release", "TEXT"),
+                ("last_seen_release", "TEXT"),
                 ("backoff_count", "INTEGER NOT NULL DEFAULT 0"),
                 ("occurrences_since_last_alert", "INTEGER NOT NULL DEFAULT 0"),
                 ("last_alert_occurrences", "INTEGER NOT NULL DEFAULT 0"),
@@ -226,6 +230,14 @@ class Database:
                 if name not in columns:
                     connection.execute(f"ALTER TABLE incidents ADD COLUMN {name} {declaration}")
                     columns.add(name)
+            connection.execute(
+                """
+                UPDATE incidents
+                SET first_seen_release = COALESCE(first_seen_release, release),
+                    last_seen_release = COALESCE(last_seen_release, release)
+                WHERE first_seen_release IS NULL OR last_seen_release IS NULL
+                """
+            )
             connection.execute("UPDATE incidents SET status = 'ignored' WHERE status = 'muted'")
             if initialize_alert_occurrences:
                 # Initialize only on schema upgrade; zero is meaningful after a successful digest.
@@ -271,6 +283,18 @@ class Database:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     incident_id TEXT NOT NULL,
                     occurred_at TEXT NOT NULL
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS source_maps (
+                    user_id TEXT NOT NULL,
+                    release TEXT NOT NULL,
+                    generated_file TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (user_id, release, generated_file)
                 )
                 """
             )
@@ -440,6 +464,41 @@ class Database:
                 user["generic_webhook_configured"] = bool(user["generic_webhook_configured"])
             return users
 
+    def save_source_map(
+        self,
+        *,
+        user_id: str,
+        release: str,
+        generated_file: str,
+        content: str,
+    ) -> None:
+        with self.connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO source_maps (user_id, release, generated_file, content, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(user_id, release, generated_file) DO UPDATE SET
+                    content = excluded.content,
+                    updated_at = excluded.updated_at
+                """,
+                (user_id, release, generated_file, content, timestamp(self.now_fn())),
+            )
+
+    def source_maps_for_release(
+        self,
+        user_id: str,
+        release: str,
+    ) -> dict[str, str]:
+        with self.connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT generated_file, content FROM source_maps
+                WHERE user_id = ? AND release = ?
+                """,
+                (user_id, release),
+            ).fetchall()
+            return {row["generated_file"]: row["content"] for row in rows}
+
     def record(
         self,
         *,
@@ -470,10 +529,11 @@ class Database:
                 """
                 INSERT INTO incidents (
                     id, fingerprint, user_id, kind, message, stack, url, environment,
-                    release, proposal, first_seen, last_seen, approval_token_hash,
+                    release, first_seen_release, last_seen_release, proposal,
+                    first_seen, last_seen, approval_token_hash,
                     approval_expires_at, notification_status, occurrences_since_last_alert,
                     last_notification_attempt_at, alert_count, breadcrumbs
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'sending', 1, ?, 0, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'sending', 1, ?, 0, ?)
                 ON CONFLICT(fingerprint) DO UPDATE SET
                     last_seen = excluded.last_seen,
                     occurrences = incidents.occurrences + 1,
@@ -487,7 +547,7 @@ class Database:
                 """,
                 (
                     incident_id, incident_fingerprint, user_id, kind, message, stack, url,
-                    environment, release, proposal, timestamp(now), timestamp(now),
+                    environment, release, release, release, proposal, timestamp(now), timestamp(now),
                     token_hash, expires, timestamp(now),
                     breadcrumbs,
                 ),
@@ -513,9 +573,10 @@ class Database:
                 (occurrence_incident_id, window_start),
             ).fetchone()["count"]
             if not is_new:
+                previous_release = row["release"]
                 regression = (
                     row["status"] == "resolved"
-                    and is_newer_release(row["release"], release)
+                    and is_newer_release(previous_release, release)
                 )
                 latest_release = row["release"]
                 if regression or (
@@ -527,20 +588,21 @@ class Database:
                     connection.execute(
                         """
                         UPDATE incidents
-                        SET status = 'regressed', release = ?, backoff_count = 0,
+                        SET status = 'regressed', release = ?, last_seen_release = ?,
+                            backoff_count = 0,
                             alert_count = 0, occurrences_since_last_alert = 0, is_regression = 1,
                             notification_status = 'pending'
                         WHERE id = ?
                         """,
-                        (release, row["id"]),
+                        (release, release, row["id"]),
                     )
                 connection.execute(
                     """
                     UPDATE incidents
-                    SET release = ?
+                    SET release = ?, last_seen_release = COALESCE(?, last_seen_release)
                     WHERE id = ?
                     """,
-                    (latest_release, row["id"]),
+                    (latest_release, release, row["id"]),
                 )
                 should_notify = False
                 status = "pending" if regression else row["notification_status"]
