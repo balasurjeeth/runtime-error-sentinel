@@ -113,6 +113,42 @@ def test_ingestion_deduplicates_and_removes_url_query_and_fragment(client):
     assert first_incident["notification_status"] == "disabled"
 
 
+def test_ingestion_persists_release_environment_and_scrubs_request_headers(client):
+    response = client.post(
+        "/v1/errors",
+        headers={
+            "X-Sentinel-Key": "ingest-test-key-for-unit-tests-only-32",
+            "Origin": "https://app.example.test",
+        },
+        json={
+            "kind": "python.exception",
+            "message": "database unavailable",
+            "environment": "staging",
+            "release": "v1.2.0",
+            "request_metadata": {
+                "method": "POST",
+                "route": "/checkout/{order_id}",
+                "status_code": 500,
+                "headers": {
+                    "Accept": "application/json",
+                    "Authorization": "Bearer private",
+                    "X-Api-Key": "private",
+                },
+            },
+        },
+    )
+    assert response.status_code == 202, response.text
+    incident = response.json()["incident"]
+    assert incident["environment"] == "staging"
+    assert incident["release"] == "v1.2.0"
+    assert incident["request_metadata"] == {
+        "method": "POST",
+        "route": "/checkout/{order_id}",
+        "status_code": 500,
+        "headers": {"Accept": "application/json"},
+    }
+
+
 def test_ingestion_requires_project_token_and_allowlisted_origin(client):
     payload = {"kind": "browser.error", "message": "blocked report"}
     assert client.post(
@@ -1489,6 +1525,7 @@ def test_email_reminder_subject_and_body_include_digest(tmp_path, monkeypatch):
     incident["regression_alert"] = True
     assert notify_new_incident(settings, incident, None) == "sent"
     assert "[REGRESSION]" in sent_messages[1]["Subject"]
+    assert "Priority: HIGH" in sent_messages[1].get_content()
 
 
 def test_webhook_payloads_prevent_chat_mentions_and_use_expected_shapes(monkeypatch):

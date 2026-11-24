@@ -128,7 +128,7 @@ def public_incident(incident: dict[str, Any]) -> dict[str, Any]:
         for key, value in incident.items()
         if key in (
             "id", "kind", "message", "stack", "url", "environment", "release",
-            "first_seen_release", "last_seen_release",
+            "first_seen_release", "last_seen_release", "request_metadata",
             "proposal", "first_seen", "last_seen", "occurrences",
             "approval_status", "notification_status", "notifications_sent",
             "status", "occurrences_since_last_alert", "last_alert_occurrences",
@@ -137,7 +137,43 @@ def public_incident(incident: dict[str, Any]) -> dict[str, Any]:
         )
     }
     incident_data["breadcrumbs"] = json.loads(incident.get("breadcrumbs") or "[]")
+    try:
+        incident_data["request_metadata"] = json.loads(
+            incident.get("request_metadata") or "{}"
+        )
+    except json.JSONDecodeError:
+        incident_data["request_metadata"] = {}
     return incident_data
+
+
+_SENSITIVE_HEADER_PARTS = (
+    "password",
+    "token",
+    "authorization",
+    "cookie",
+    "secret",
+    "api-key",
+    "apikey",
+)
+
+
+def scrub_request_metadata(metadata: dict[str, Any] | None) -> str:
+    if metadata is None:
+        return "{}"
+    headers = {
+        name: scrub_sensitive_text(value) or ""
+        for name, value in metadata["headers"].items()
+        if not any(part in name.casefold() for part in _SENSITIVE_HEADER_PARTS)
+    }
+    return json.dumps(
+        {
+            "method": metadata["method"][:16],
+            "route": (scrub_sensitive_text(metadata["route"]) or "")[:2048],
+            "status_code": metadata["status_code"],
+            "headers": headers,
+        },
+        separators=(",", ":"),
+    )
 
 
 def sparkline_svg(values: list[int]) -> str:
@@ -367,6 +403,9 @@ document.querySelectorAll("[data-status]").forEach(function(button){{
         clean_url = scrub_sensitive_text(sanitize_url(report.url))
         environment = scrub_sensitive_text(report.environment)
         release = scrub_sensitive_text(report.release)
+        request_metadata = scrub_request_metadata(
+            report.request_metadata.model_dump() if report.request_metadata else None
+        )
         if release:
             stored_maps = db.source_maps_for_release(user["id"], release)
             source_maps = {
@@ -410,6 +449,7 @@ document.querySelectorAll("[data-status]").forEach(function(button){{
             url=clean_url,
             environment=environment,
             release=release,
+            request_metadata=request_metadata,
             breadcrumbs=json.dumps(breadcrumbs, separators=(",", ":")),
             proposal=suggest_fix(kind, message, stack),
             user_id=user["id"],
@@ -560,6 +600,14 @@ last seen <time>{html.escape(incident["last_seen"])}</time></p></article>"""
             for label, value in metadata
         )
         try:
+            request_metadata = json.dumps(
+                json.loads(incident.get("request_metadata") or "{}"),
+                indent=2,
+                sort_keys=True,
+            )
+        except (json.JSONDecodeError, TypeError):
+            request_metadata = "{}"
+        try:
             breadcrumbs = json.loads(incident.get("breadcrumbs") or "[]")
         except json.JSONDecodeError:
             breadcrumbs = []
@@ -592,6 +640,7 @@ last seen <time>{html.escape(incident["last_seen"])}</time></p></article>"""
 <article class="card"><h2>{safe_kind}: {safe_message}</h2>
 {metadata_html}<p id="action-error" class="error" role="status"></p>{buttons}</article>
 <section class="card"><h2>Stack trace</h2><pre>{html.escape(incident.get("stack") or "No stack trace supplied.")}</pre></section>
+<section class="card"><h2>Request metadata</h2><pre>{html.escape(request_metadata)}</pre></section>
 <section class="card"><h2>Recent breadcrumbs</h2>
 <ol class="breadcrumbs">{breadcrumb_html or "<li>No breadcrumbs supplied.</li>"}</ol></section>
 <section class="card"><h2>Occurrence timeline (latest 100)</h2>

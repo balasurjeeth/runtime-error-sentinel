@@ -98,6 +98,65 @@ three seconds). Rate-limited requests receive `429` and a `Retry-After` header.
 Buckets are process-local; multi-worker deployments should enforce shared rate
 limits at the gateway as well.
 
+## Python SDK and middleware
+
+The `sentinel_sdk` package uses only the Python standard library. Create one
+client per application process with that owner's ingest key. `origin` must be
+included in the Sentinel service's `ALLOWED_ORIGINS`. Release and environment
+are attached to every SDK report when configured; they remain optional in the
+HTTP API for compatibility with existing reporters.
+
+```python
+from sentinel_sdk import SentinelASGIMiddleware, SentinelClient
+
+sentinel = SentinelClient(
+    "https://your-sentinel.example.com",
+    project_token="your-owner-ingest-key",
+    origin="https://orders.internal.example",
+    environment="production",
+    release="v1.2.0",
+)
+app.add_middleware(SentinelASGIMiddleware, client=sentinel)
+```
+
+The ASGI middleware captures unhandled request exceptions, records the HTTP
+method, matched route (or path), 500 status, and safe request headers, then
+re-raises the original exception. For Flask, install Flask separately and wrap
+the app to capture Flask's handled request exceptions without changing its
+normal error response:
+
+```python
+from sentinel_sdk import SentinelClient, SentinelFlaskMiddleware
+
+sentinel = SentinelClient(
+    "https://your-sentinel.example.com",
+    project_token="your-owner-ingest-key",
+    origin="https://orders.internal.example",
+    environment="production",
+    release="v1.2.0",
+)
+flask_sentinel = SentinelFlaskMiddleware(app, sentinel)
+```
+
+`SentinelWSGIMiddleware` is also available for WSGI applications that let
+exceptions escape. Global unhandled main-thread and `threading.Thread`
+exceptions can be captured while preserving the previous Python hooks:
+
+```python
+from sentinel_sdk import install_global_hooks
+
+remove_sentinel_hooks = install_global_hooks(sentinel)
+```
+
+All reports are serialized into a bounded in-memory queue and sent by one daemon
+worker with a finite network timeout; host request and exception threads never
+perform network I/O. If the queue is full, the report is dropped and counted in
+`sentinel.dropped_reports`. Network failures are logged and dropped (not retried).
+Call `sentinel.close()` during orderly shutdown to allow queued reports to drain;
+it has a bounded wait. The SDK strips authorization, cookie, token, password,
+secret, and API-key headers before enqueueing, and the Sentinel API applies the
+same filtering before database storage.
+
 ## Production source maps
 
 Upload each release's JavaScript source maps before sending browser events. Use

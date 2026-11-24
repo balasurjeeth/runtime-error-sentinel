@@ -17,6 +17,22 @@ class Breadcrumb(BaseModel):
     status: int | None = Field(default=None, ge=100, le=599)
 
 
+class RequestMetadata(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    method: str = Field(min_length=1, max_length=16)
+    route: str = Field(min_length=1, max_length=2048)
+    status_code: int = Field(ge=100, le=599)
+    headers: dict[str, str] = Field(default_factory=dict, max_length=50)
+
+    @field_validator("headers")
+    @classmethod
+    def limit_header_lengths(cls, value: dict[str, str]) -> dict[str, str]:
+        if any(len(name) > 100 or len(content) > 2000 for name, content in value.items()):
+            raise ValueError("Request header names or values are too long")
+        return value
+
+
 class ErrorReport(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -26,6 +42,7 @@ class ErrorReport(BaseModel):
     url: str | None = Field(default=None, max_length=2048)
     environment: str | None = Field(default=None, max_length=80)
     release: str | None = Field(default=None, max_length=120)
+    request_metadata: RequestMetadata | None = None
     breadcrumbs: list[Breadcrumb] = Field(default_factory=list, max_length=20)
 
 

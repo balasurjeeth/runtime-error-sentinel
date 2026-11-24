@@ -336,6 +336,7 @@ def notify_new_incident(
             "A recurring runtime error was reported." if reminder
             else "A new runtime error was reported."
         ),
+        "Priority: HIGH" if regression else "",
         "This incident has returned after being resolved." if regression else "",
         alert_summary,
         "",

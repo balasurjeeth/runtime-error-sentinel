@@ -161,6 +161,7 @@ class Database:
                     release TEXT,
                     first_seen_release TEXT,
                     last_seen_release TEXT,
+                    request_metadata TEXT NOT NULL DEFAULT '{}',
                     proposal TEXT NOT NULL,
                     first_seen TEXT NOT NULL,
                     last_seen TEXT NOT NULL,
@@ -217,6 +218,7 @@ class Database:
                 ("status", "TEXT NOT NULL DEFAULT 'open'"),
                 ("first_seen_release", "TEXT"),
                 ("last_seen_release", "TEXT"),
+                ("request_metadata", "TEXT NOT NULL DEFAULT '{}'"),
                 ("backoff_count", "INTEGER NOT NULL DEFAULT 0"),
                 ("occurrences_since_last_alert", "INTEGER NOT NULL DEFAULT 0"),
                 ("last_alert_occurrences", "INTEGER NOT NULL DEFAULT 0"),
@@ -518,6 +520,7 @@ class Database:
         velocity_alert_threshold: int = 50,
         velocity_alert_window_seconds: int = 60,
         breadcrumbs: str = "[]",
+        request_metadata: str = "{}",
     ) -> tuple[dict[str, Any], bool, str | None, bool]:
         now = self.now_fn()
         token = secrets.token_urlsafe(32)
@@ -529,13 +532,17 @@ class Database:
                 """
                 INSERT INTO incidents (
                     id, fingerprint, user_id, kind, message, stack, url, environment,
-                    release, first_seen_release, last_seen_release, proposal,
+                    release, first_seen_release, last_seen_release, request_metadata, proposal,
                     first_seen, last_seen, approval_token_hash,
                     approval_expires_at, notification_status, occurrences_since_last_alert,
                     last_notification_attempt_at, alert_count, breadcrumbs
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'sending', 1, ?, 0, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'sending', 1, ?, 0, ?)
                 ON CONFLICT(fingerprint) DO UPDATE SET
                     last_seen = excluded.last_seen,
+                    request_metadata = CASE
+                        WHEN excluded.request_metadata != '{}' THEN excluded.request_metadata
+                        ELSE incidents.request_metadata
+                    END,
                     occurrences = incidents.occurrences + 1,
                     occurrences_since_last_alert = incidents.occurrences_since_last_alert + 1,
                     breadcrumbs = CASE
@@ -547,8 +554,8 @@ class Database:
                 """,
                 (
                     incident_id, incident_fingerprint, user_id, kind, message, stack, url,
-                    environment, release, release, release, proposal, timestamp(now), timestamp(now),
-                    token_hash, expires, timestamp(now),
+                    environment, release, release, release, request_metadata, proposal,
+                    timestamp(now), timestamp(now), token_hash, expires, timestamp(now),
                     breadcrumbs,
                 ),
             ).fetchone()

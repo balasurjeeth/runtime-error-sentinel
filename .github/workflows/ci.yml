@@ -25,9 +25,9 @@ jobs:
       - name: Run tests
         run: python -m pytest -q
       - name: Lint
-        run: python -m ruff check --select E4,E7,E9,F sentinel tests
+        run: python -m ruff check --select E4,E7,E9,F sentinel sentinel_sdk tests
       - name: Compile
-        run: python -m compileall -q sentinel tests
+        run: python -m compileall -q sentinel sentinel_sdk tests
 
   browser:
     runs-on: ubuntu-latest
